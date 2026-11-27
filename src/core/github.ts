@@ -1,5 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
+import { t } from './i18n';
+import { HIDE, findOnPath } from './platform';
 
 export class GhError extends Error {}
 
@@ -7,23 +9,31 @@ export class GhError extends Error {}
 export function ghPath(): string {
   if (process.env.TASKSPACE_GH) return process.env.TASKSPACE_GH;
   for (const c of ['/opt/homebrew/bin/gh', '/usr/local/bin/gh']) if (fs.existsSync(c)) return c;
-  return 'gh';
+  return findOnPath('gh') ?? 'gh';
+}
+
+/** TASKSPACE_GH pode ser um script .js/.mjs (testes): roda com o próprio node. */
+function ghInvocation(args: string[]): [string, string[]] {
+  const p = ghPath();
+  return /\.m?js$/.test(p) ? [process.execPath, [p, ...args]] : [p, args];
 }
 
 const GH_ENV = { ...process.env, GH_PROMPT_DISABLED: '1', GH_NO_UPDATE_NOTIFIER: '1' };
 
 export function gh(cwd: string, args: string[]): string {
   try {
-    return execFileSync(ghPath(), args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: GH_ENV });
+    const [cmd, argv] = ghInvocation(args);
+    return execFileSync(cmd, argv, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: GH_ENV, ...HIDE });
   } catch (e: any) {
-    if (e.code === 'ENOENT') throw new GhError('GitHub CLI (gh) não encontrado. Instale com: brew install gh');
-    throw new GhError(`gh ${args.slice(0, 2).join(' ')} falhou: ${(e.stderr?.toString() || e.message || '').trim()}`);
+    if (e.code === 'ENOENT') throw new GhError(t('GitHub CLI (gh) not found. Install it from https://cli.github.com and run: gh auth login'));
+    throw new GhError(t('gh {0} failed: {1}', args.slice(0, 2).join(' '), (e.stderr?.toString() || e.message || '').trim()));
   }
 }
 
 export function ghAuthOk(): boolean {
   try {
-    execFileSync(ghPath(), ['auth', 'status'], { stdio: 'ignore', env: GH_ENV });
+    const [cmd, argv] = ghInvocation(['auth', 'status']);
+    execFileSync(cmd, argv, { stdio: 'ignore', env: GH_ENV, ...HIDE });
     return true;
   } catch {
     return false;

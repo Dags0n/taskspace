@@ -4,6 +4,8 @@
  */
 import { execFile } from 'node:child_process';
 import * as path from 'node:path';
+import { t } from './i18n';
+import { HIDE } from './platform';
 
 export interface SyncMainOptions {
   /** força uma branch para todos; padrão: a branch padrão de cada repo (origin/HEAD), ou main */
@@ -33,20 +35,25 @@ export interface RepoSyncResult {
   detail?: string;
 }
 
-const GIT_ENV: NodeJS.ProcessEnv = {
-  ...process.env,
-  // Sem isso, um remote https sem credencial fica parado esperando usuário/senha.
-  GIT_TERMINAL_PROMPT: '0',
-  // Idem para ssh com chave sem agente: falha em vez de travar esperando a senha.
-  GIT_SSH_COMMAND: process.env.GIT_SSH_COMMAND ?? 'ssh -o BatchMode=yes',
-};
+// Sem isso, um remote https sem credencial fica parado esperando usuário/senha.
+const BASE_ENV: NodeJS.ProcessEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
 
-function run(cwd: string, args: string[]): Promise<{ ok: boolean; out: string }> {
+function run(cwd: string, args: string[], env: NodeJS.ProcessEnv = BASE_ENV): Promise<{ ok: boolean; out: string }> {
   return new Promise((resolve) =>
-    execFile('git', ['-C', cwd, ...args], { env: GIT_ENV, maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) =>
+    execFile('git', ['-C', cwd, ...args], { env, maxBuffer: 64 * 1024 * 1024, ...HIDE }, (err, stdout, stderr) =>
       resolve({ ok: !err, out: `${stdout ?? ''}${stderr ?? ''}`.trim() }),
     ),
   );
+}
+
+/**
+ * Para o fetch: ssh com chave sem agente falha em vez de travar esperando a senha (BatchMode).
+ * Só quando o usuário não configurou o próprio ssh (core.sshCommand, ex.: agente do 1Password).
+ */
+async function fetchEnv(repo: string): Promise<NodeJS.ProcessEnv> {
+  if (process.env.GIT_SSH_COMMAND || process.env.GIT_SSH) return BASE_ENV;
+  const custom = (await run(repo, ['config', '--get', 'core.sshCommand'])).out;
+  return custom ? BASE_ENV : { ...BASE_ENV, GIT_SSH_COMMAND: 'ssh -o BatchMode=yes' };
 }
 
 async function out(cwd: string, args: string[]): Promise<string> {
@@ -85,10 +92,10 @@ async function syncOne(repo: string, opts: SyncMainOptions): Promise<RepoSyncRes
   });
 
   const skipReason = opts.skip?.get(repo);
-  if (skipReason) return { ...base, status: 'skipped', message: `pulado: ${skipReason}` };
+  if (skipReason) return { ...base, status: 'skipped', message: t('skipped: {0}', skipReason) };
 
   const current = await out(repo, ['branch', '--show-current']);
-  if (!current) return fail('pulado: HEAD destacado (detached), sem branch atual');
+  if (!current) return fail(t('skipped: detached HEAD, no current branch'));
 
   const changed = (await out(repo, ['diff', '--name-only', 'HEAD'])).split('\n').filter(Boolean);
   const switching = current !== branch;
@@ -101,22 +108,28 @@ async function syncOne(repo: string, opts: SyncMainOptions): Promise<RepoSyncRes
 
   // Fetch e checagens antes do checkout, para não deixar o repo trocado de branch e sem atualizar.
   const remote = (await out(repo, ['config', `branch.${branch}.remote`])) || 'origin';
-  const fetched = await run(repo, ['fetch', '--quiet', remote]);
-  if (!fetched.ok) return fail(`fetch falhou: ${firstError(fetched.out)}`, fetched.out);
+  const fetched = await run(repo, ['fetch', '--quiet', remote], await fetchEnv(repo));
+  if (!fetched.ok) return fail(t('fetch failed: {0}', firstError(fetched.out)), fetched.out);
   const up = await run(repo, ['rev-parse', '--abbrev-ref', `${branch}@{upstream}`]);
-  if (!up.ok) return fail(`não dá para dar pull: ${firstError(up.out)}`);
+  if (!up.ok) return fail(t('cannot pull: {0}', firstError(up.out)));
   const upstream = up.out;
   const behind = Number(await out(repo, ['rev-list', '--count', `${branch}..${upstream}`])) || 0;
   const ahead = Number(await out(repo, ['rev-list', '--count', `${upstream}..${branch}`])) || 0;
   if (ahead > 0 && behind > 0) {
-    return fail(`${branch} divergiu de ${upstream} (${ahead} commit(s) só local, ${behind} só remoto): o pull --ff-only recusa`);
+    return fail(t('{0} diverged from {1} ({2} local-only commit(s), {3} remote-only): pull --ff-only refuses', branch, upstream, ahead, behind));
   }
   if (switching) {
     const c = await clashes('HEAD', branch);
-    if (c) return fail(`não trocou de branch: alteração sem commit em arquivo que muda entre ${current} e ${branch} (${c})`);
+    if (c) return fail(t('did not switch branch: uncommitted change in a file that differs between {0} and {1} ({2})', current, branch, c));
   }
   const c2 = behind > 0 ? await clashes(branch, upstream) : '';
-  if (c2) return fail(`não atualizou: alteração sem commit em arquivo que muda no remoto (${c2})${switching ? `; continua em ${current}` : ''}`);
+  if (c2) {
+    return fail(
+      switching
+        ? t('not updated: uncommitted change in a file that changes on the remote ({0}); still on {1}', c2, current)
+        : t('not updated: uncommitted change in a file that changes on the remote ({0})', c2),
+    );
+  }
 
   const extra = {
     from: switching ? current : undefined,
@@ -130,18 +143,23 @@ async function syncOne(repo: string, opts: SyncMainOptions): Promise<RepoSyncRes
       ...extra,
       status: 'ok',
       newCommits: behind,
-      message: behind > 0 ? `receberia ${behind} commit(s) novo(s)` : 'já está atualizada',
+      message: behind > 0 ? t('would receive {0} new commit(s)', behind) : t('already up to date'),
     };
   }
 
   if (switching) {
     const co = await run(repo, ['checkout', '-q', branch]);
-    if (!co.ok) return fail(`checkout ${branch} falhou: ${firstError(co.out)}`, co.out);
+    if (!co.ok) return fail(t('checkout {0} failed: {1}', branch, firstError(co.out)), co.out);
   }
   const before = await out(repo, ['rev-parse', 'HEAD']);
   const merged = await run(repo, ['merge', '--ff-only', '-q', upstream]);
   if (!merged.ok) {
-    return fail(`pull falhou: ${firstError(merged.out)}${switching ? ` (já trocou para ${branch}; estava em ${current})` : ''}`, merged.out);
+    return fail(
+      switching
+        ? t('pull failed: {0} (already switched to {1}; was on {2})', firstError(merged.out), branch, current)
+        : t('pull failed: {0}', firstError(merged.out)),
+      merged.out,
+    );
   }
   const after = await out(repo, ['rev-parse', 'HEAD']);
   const n = before === after ? 0 : Number(await out(repo, ['rev-list', '--count', `${before}..${after}`])) || 0;
@@ -150,7 +168,7 @@ async function syncOne(repo: string, opts: SyncMainOptions): Promise<RepoSyncRes
     ...extra,
     status: 'ok',
     newCommits: n,
-    message: n ? `atualizada: ${n} commit(s) novo(s) (${before.slice(0, 8)} → ${after.slice(0, 8)})` : 'já estava atualizada',
+    message: n ? t('updated: {0} new commit(s) ({1} → {2})', n, before.slice(0, 8), after.slice(0, 8)) : t('was already up to date'),
   };
 }
 
@@ -177,17 +195,17 @@ export async function syncMain(repos: string[], opts: SyncMainOptions = {}): Pro
 export function formatSyncReport(results: RepoSyncResult[], dryRun: boolean, colors = false): { text: string; problems: number } {
   const c = (code: string) => (colors ? code : '');
   const [RED, GREEN, YELLOW, DIM, BOLD, RESET] = ['\x1b[31m', '\x1b[32m', '\x1b[33m', '\x1b[2m', '\x1b[1m', '\x1b[0m'].map(c);
-  const sim = dryRun ? '[simulação] ' : '';
+  const sim = dryRun ? `${t('[dry run]')} ` : '';
   const lines: string[] = [];
   for (const r of results) {
     lines.push(`${BOLD}▸ ${r.id}${RESET}`);
     if (r.status === 'ok') {
       const from = r.from
         ? r.carried
-          ? ` ${YELLOW}(estava em ${r.from}; ${r.carried} arquivo(s) sem commit ${dryRun ? 'viriam' : 'vieram'} junto)${RESET}`
-          : ` ${DIM}(estava em ${r.from})${RESET}`
+          ? ` ${YELLOW}(${dryRun ? t('was on {0}; {1} uncommitted file(s) would come along', r.from, r.carried) : t('was on {0}; {1} uncommitted file(s) came along', r.from, r.carried)})${RESET}`
+          : ` ${DIM}(${t('was on {0}', r.from)})${RESET}`
         : '';
-      const local = r.localAhead ? ` ${YELLOW}(${r.localAhead} commit(s) local(is) não enviados)${RESET}` : '';
+      const local = r.localAhead ? ` ${YELLOW}(${t('{0} local commit(s) not pushed', r.localAhead)})${RESET}` : '';
       lines.push(`  ${GREEN}✔ ${sim}${r.branch} ${r.message}${RESET}${local}${from}`);
     } else if (r.status === 'skipped') {
       lines.push(`  ${YELLOW}⏸ ${r.message}${RESET}`);
@@ -200,20 +218,20 @@ export function formatSyncReport(results: RepoSyncResult[], dryRun: boolean, col
   const problems = results.filter((r) => r.status === 'problem');
   const skipped = results.filter((r) => r.status === 'skipped');
   const carried = ok.filter((r) => r.carried);
-  const label = dryRun ? ' [simulação]' : '';
+  const label = dryRun ? ` ${t('[dry run]')}` : '';
   lines.push('');
   if (carried.length) {
-    lines.push(`${YELLOW}${BOLD}Alterações sem commit que ${dryRun ? 'iriam' : 'agora estão'} na branch padrão${label}:${RESET}`);
-    for (const r of carried) lines.push(`  ${r.id} — vindos de ${r.from}`);
+    lines.push(`${YELLOW}${BOLD}${dryRun ? t('Uncommitted changes that would move to the default branch') : t('Uncommitted changes now on the default branch')}${label}:${RESET}`);
+    for (const r of carried) lines.push(`  ${r.id} — ${t('from {0}', r.from)}`);
   }
   if (skipped.length) {
-    lines.push(`${YELLOW}${BOLD}Pulados${label}:${RESET}`);
-    for (const r of skipped) lines.push(`  ${r.id} — ${r.message.replace(/^pulado: /, '')}`);
+    lines.push(`${YELLOW}${BOLD}${t('Skipped')}${label}:${RESET}`);
+    for (const r of skipped) lines.push(`  ${r.id} — ${r.message}`);
   }
   if (!problems.length) {
-    lines.push(`${GREEN}${BOLD}Tudo certo${label}:${RESET} ${ok.length} repositório(s) na branch padrão e atualizados.`);
+    lines.push(`${GREEN}${BOLD}${t('All good')}${label}:${RESET} ${t('{0} repo(s) on the default branch and up to date.', ok.length)}`);
   } else {
-    lines.push(`${RED}${BOLD}${problems.length} de ${results.length} repositório(s) com problema${label}:${RESET}`);
+    lines.push(`${RED}${BOLD}${t('{0} of {1} repo(s) with problems', problems.length, results.length)}${label}:${RESET}`);
     for (const r of problems) lines.push(`  ${r.id} — ${r.message}`);
   }
   return { text: lines.join('\n'), problems: problems.length };

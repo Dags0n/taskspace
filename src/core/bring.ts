@@ -6,9 +6,11 @@ import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { existsInHead, git, statusEntries } from './git';
+import { t } from './i18n';
 import { isInside } from './paths';
 import { makeMatcher } from './patterns';
-import { DEFAULT_DEPS, DEFAULT_PERSONAL, addExcludeBlock, cloneCopy } from './sync';
+import { HIDE, copyTree, toPosix } from './platform';
+import { DEFAULT_DEPS, DEFAULT_PERSONAL, addExcludeBlock } from './sync';
 
 export type LocalKind = 'modified' | 'new' | 'deleted' | 'renamed' | 'untracked' | 'ignored' | 'file';
 
@@ -22,15 +24,18 @@ export interface LocalItem {
   personal?: boolean;
 }
 
-export const KIND_LABEL: Record<LocalKind, string> = {
-  modified: 'modificado',
-  new: 'novo (no stage)',
-  deleted: 'apagado',
-  renamed: 'renomeado',
-  untracked: 'não rastreado',
-  ignored: 'ignorado pelo git',
-  file: 'arquivo',
-};
+export function kindLabel(kind: LocalKind): string {
+  const labels: Record<LocalKind, string> = {
+    modified: t('modified'),
+    new: t('new (staged)'),
+    deleted: t('deleted'),
+    renamed: t('renamed'),
+    untracked: t('untracked'),
+    ignored: t('ignored by git'),
+    file: t('file'),
+  };
+  return labels[kind];
+}
 
 const MAX_ITEMS = 300;
 
@@ -72,7 +77,7 @@ export function listLocalChanges(
     const rel = e.path.replace(/\/+$/, '');
     if (isPersonal(rel)) continue;
     if (e.x === '!') {
-      if (!deps.has(path.basename(rel)) && !isNoise(rel)) items.push({ path: rel, kind: 'ignored', isDir });
+      if (!deps.has(path.posix.basename(rel)) && !isNoise(rel)) items.push({ path: rel, kind: 'ignored', isDir });
     } else if (e.x === '?') {
       items.push({ path: rel, kind: 'untracked', isDir });
     } else if (e.x === 'R' || e.x === 'C') {
@@ -104,8 +109,8 @@ export interface BringReport {
 
 function safeRel(source: string, rel: string): string {
   const abs = path.resolve(source, rel);
-  if (!isInside(abs, source) || abs === path.resolve(source)) throw new Error(`Caminho fora do repo: ${rel}`);
-  return path.relative(source, abs);
+  if (!isInside(abs, source) || abs === path.resolve(source)) throw new Error(t('Path outside the repo: {0}', rel));
+  return toPosix(path.relative(source, abs));
 }
 
 /** Aplica só a alteração local (diff contra o HEAD da main), não o arquivo inteiro. */
@@ -114,12 +119,14 @@ function applyLocalDiff(source: string, worktree: string, paths: string[]): 'app
   const flags = ['--binary', '--no-ext-diff', '--no-textconv', '--no-color', '--no-relative', '--src-prefix=a/', '--dst-prefix=b/', '-M'];
   const patch = execFileSync('git', ['-C', source, 'diff', ...flags, 'HEAD', '--', ...paths], {
     maxBuffer: 256 * 1024 * 1024,
+    ...HIDE,
   });
   if (!patch.length) return 'empty';
   const run = (extra: string[]) =>
     execFileSync('git', ['-C', worktree, 'apply', '--whitespace=nowarn', ...extra, '-'], {
       input: patch,
       stdio: ['pipe', 'pipe', 'pipe'],
+      ...HIDE,
     });
   try {
     run([]);
@@ -146,13 +153,13 @@ export function bringFromMain(source: string, worktree: string, items: LocalItem
       const src = path.join(source, rel);
       const dst = path.join(worktree, rel);
       if (it.personal && (it.kind === 'modified' || it.kind === 'new')) {
-        cloneCopy(src, dst, false);
+        copyTree(src, dst, false);
         if (existsInHead(worktree, rel)) git(worktree, ['update-index', '--skip-worktree', '--', rel]);
         else toExclude.push(rel);
         r.personal.push(rel);
       } else if (it.kind === 'untracked' || it.kind === 'ignored' || it.kind === 'file') {
-        if (!fs.existsSync(src)) throw new Error('não existe mais na main');
-        cloneCopy(src, dst, it.isDir ?? fs.statSync(src).isDirectory());
+        if (!fs.existsSync(src)) throw new Error(t('no longer exists in main'));
+        copyTree(src, dst, it.isDir ?? fs.statSync(src).isDirectory());
         if (it.personal && it.kind !== 'ignored') {
           // pessoal = fora dos commits: rastreado → skip-worktree; senão → info/exclude
           if (it.kind === 'file' && existsInHead(worktree, rel)) git(worktree, ['update-index', '--skip-worktree', '--', rel]);
@@ -164,7 +171,7 @@ export function bringFromMain(source: string, worktree: string, items: LocalItem
         const res = applyLocalDiff(source, worktree, paths);
         if (res === 'conflict') r.conflicts.push(rel);
         else if (res === 'applied') r.applied.push(rel);
-        else throw new Error('sem alteração local');
+        else throw new Error(t('no local change'));
       }
     } catch (e: any) {
       r.failed.push({ path: it.path, error: String(e.message ?? e) });

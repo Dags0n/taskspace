@@ -1,5 +1,7 @@
 src/**
 node_modules/**
+test/**
+.github/**
 build.mjs
 tsconfig.json
 **/*.map

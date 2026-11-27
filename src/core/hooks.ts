@@ -1,21 +1,24 @@
-import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { t } from './i18n';
 import { BIN_DIR } from './paths';
+import { IS_WIN, findOnPath } from './platform';
 
 export const CLAUDE_SETTINGS = process.env.TASKSPACE_CLAUDE_SETTINGS ?? path.join(os.homedir(), '.claude', 'settings.json');
+export const DEPLOYED_HOOK = path.join(BIN_DIR, 'hook.js');
+/** Lançador para macOS/Linux sem node instalado: roda o hook com o runtime do próprio VS Code. */
+const LAUNCHER = path.join(BIN_DIR, 'run-hook.sh');
 
-/** Marca no comando: identifica os hooks do Taskspace em qualquer caminho. */
+/** Marca no comando: identifica os hooks do Taskspace em qualquer caminho e formato. */
 const MARKER = '--taskspace-hook';
 
 /** Com TASKSPACE_HOME de teste, instalar hooks no settings real apontaria o Claude para a pasta de teste. */
 function assertNotTestHome(): void {
   if (process.env.TASKSPACE_HOME && !process.env.TASKSPACE_CLAUDE_SETTINGS) {
-    throw new Error('TASKSPACE_HOME foi alterado (modo de teste): defina TASKSPACE_CLAUDE_SETTINGS para não mexer no ~/.claude/settings.json real.');
+    throw new Error(t('TASKSPACE_HOME was changed (test mode): set TASKSPACE_CLAUDE_SETTINGS so the real ~/.claude/settings.json is not touched.'));
   }
 }
-export const DEPLOYED_HOOK = path.join(BIN_DIR, 'hook.js');
 
 /** Eventos só observados: rodam em background (async) para não atrasar o Claude. */
 const STATUS_EVENTS = [
@@ -38,36 +41,63 @@ const GUARD_MATCHER = 'Edit|Write|MultiEdit|NotebookEdit|EnterWorktree';
 /** Ferramentas que esperam o usuário: só marcam o estado "precisa de você" (async). */
 const WAITING_MATCHER = 'AskUserQuestion|ExitPlanMode';
 
+/** Um node de verdade: caminhos estáveis primeiro (o execPath do Homebrew muda a cada upgrade), depois o PATH. */
+export function findNode(): string | undefined {
+  const fixed = IS_WIN
+    ? [
+        path.join(process.env.ProgramFiles ?? 'C:\\Program Files', 'nodejs', 'node.exe'),
+        process.env.NVM_SYMLINK ? path.join(process.env.NVM_SYMLINK, 'node.exe') : '',
+      ]
+    : ['/opt/homebrew/bin/node', '/usr/local/bin/node', '/usr/bin/node'];
+  for (const c of fixed) if (c && fs.existsSync(c)) return c;
+  const onPath = findOnPath('node');
+  // dentro do VS Code o PATH pode levar ao próprio Electron, que sem ELECTRON_RUN_AS_NODE abre uma janela
+  if (onPath && !/code helper|electron/i.test(onPath)) return onPath;
+  return undefined;
+}
+
+function writeLauncher(): string {
+  const body = [
+    '#!/bin/sh',
+    '# Gerado pelo Taskspace: roda o hook com o runtime do VS Code (não há node instalado).',
+    `ELECTRON_RUN_AS_NODE=1 exec "${process.execPath}" "${DEPLOYED_HOOK}" "$@"`,
+    '',
+  ].join('\n');
+  fs.mkdirSync(BIN_DIR, { recursive: true });
+  if (!fs.existsSync(LAUNCHER) || fs.readFileSync(LAUNCHER, 'utf8') !== body) fs.writeFileSync(LAUNCHER, body);
+  fs.chmodSync(LAUNCHER, 0o755);
+  return LAUNCHER;
+}
+
+interface HookSpec {
+  ev: string;
+  matcher?: string;
+  async: boolean;
+  timeout: number;
+}
+
+function specs(): HookSpec[] {
+  return [
+    ...STATUS_EVENTS.map((ev) => ({ ev, matcher: MATCHER_EVENTS.has(ev) ? '*' : undefined, async: true, timeout: 10 })),
+    { ev: 'PreToolUse', matcher: WAITING_MATCHER, async: true, timeout: 10 },
+    { ev: 'PreToolUse', matcher: GUARD_MATCHER, async: false, timeout: 5 },
+  ];
+}
+
 /**
- * Comando que roda o hook. Prefere um node em caminho estável (o execPath do Homebrew aponta para a
- * pasta da versão, que muda a cada upgrade); depois o node do PATH (nvm, asdf, volta...); por último o
- * próprio binário do VS Code/Electron em modo node.
+ * Como o Claude Code chama o hook:
+ * - Windows: forma "exec" (command + args, sem shell), porque o shell pode ser PowerShell ou Git Bash;
+ * - macOS/Linux: comando de shell, que funciona também em versões antigas do Claude Code (sem "args").
  */
-function interpreter(): string {
-  for (const c of ['/opt/homebrew/bin/node', '/usr/local/bin/node']) if (fs.existsSync(c)) return `"${c}"`;
-  try {
-    const p = execFileSync('/usr/bin/which', ['node'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
-    if (p) return `"${p}"`;
-  } catch {
-    /* sem node no PATH */
+function handler(spec: HookSpec): any {
+  const extra = spec.async ? { async: true, timeout: spec.timeout } : { timeout: spec.timeout };
+  const node = findNode();
+  if (IS_WIN) {
+    if (!node) throw new Error(t('Node.js was not found. Install it (nodejs.org) to enable session status and the edit guard.'));
+    return { type: 'command', command: node, args: [DEPLOYED_HOOK, MARKER], ...extra };
   }
-  return process.versions.electron ? `ELECTRON_RUN_AS_NODE=1 "${process.execPath}"` : `"${process.execPath}"`;
-}
-
-/** O interpretador de um comando já instalado ainda existe? (ex.: node desinstalado) */
-function interpreterExists(command: string): boolean {
-  const m = command.match(/^(?:ELECTRON_RUN_AS_NODE=1 )?"([^"]+)"/);
-  return !m || fs.existsSync(m[1]);
-}
-
-/** Identidade do hook sem o interpretador: CLI e extensão podem achar nodes diferentes e ambos servem. */
-function hookKey(h: any): any {
-  const m = typeof h?.command === 'string' ? h.command.match(/"([^"]*hook\.js)"/) : null;
-  return { ...h, command: m ? `${m[1]} ${MARKER}` : h?.command };
-}
-
-export function hookCommand(): string {
-  return `${interpreter()} "${DEPLOYED_HOOK}" ${MARKER}`;
+  const command = node ? `"${node}" "${DEPLOYED_HOOK}" ${MARKER}` : `"${writeLauncher()}" ${MARKER}`;
+  return { type: 'command', command, ...extra };
 }
 
 /** Copia o hook para o caminho estável (~/.taskspace/bin/hook.js) se mudou. */
@@ -80,9 +110,26 @@ export function deployHook(srcHookJs: string): void {
   fs.renameSync(tmp, DEPLOYED_HOOK);
 }
 
+function commandText(h: any): string {
+  return [h?.command, ...(Array.isArray(h?.args) ? h.args : [])].filter((x) => typeof x === 'string').join(' ');
+}
+
 function isOurs(h: any): boolean {
-  if (typeof h?.command !== 'string') return false;
-  return h.command.includes(MARKER) || /taskspace[\\/](dist|bin)[\\/]hook\.js/.test(h.command);
+  const text = commandText(h);
+  return text.includes(MARKER) || /taskspace[\\/](dist|bin)[\\/]hook\.js/.test(text);
+}
+
+/** O executável do hook instalado ainda existe? (ex.: node desinstalado) */
+function launcherExists(h: any): boolean {
+  if (Array.isArray(h.args)) return fs.existsSync(h.command);
+  const m = String(h.command).match(/^(?:ELECTRON_RUN_AS_NODE=1 )?"([^"]+)"/);
+  return !m || fs.existsSync(m[1]);
+}
+
+/** Aponta para o hook implantado (e não para um caminho antigo, como a pasta da extensão)? */
+function targetsDeployed(h: any): boolean {
+  const text = commandText(h);
+  return text.includes(DEPLOYED_HOOK) || text.includes(LAUNCHER);
 }
 
 function readSettings(): any {
@@ -91,7 +138,7 @@ function readSettings(): any {
   try {
     return JSON.parse(text);
   } catch {
-    throw new Error(`${CLAUDE_SETTINGS} não é um JSON válido; não vou mexer nele.`);
+    throw new Error(t('{0} is not valid JSON; leaving it untouched.', CLAUDE_SETTINGS));
   }
 }
 
@@ -107,22 +154,6 @@ function stripOurs(settings: any): void {
     else delete hooks[ev];
   }
   if (!Object.keys(hooks).length) delete settings.hooks;
-}
-
-/** Os grupos de hook que o Taskspace instala, por evento. */
-function ourGroups(): Record<string, any[]> {
-  const command = hookCommand();
-  const groups: Record<string, any[]> = {};
-  for (const ev of STATUS_EVENTS) {
-    const g: any = { hooks: [{ type: 'command', command, async: true, timeout: 10 }] };
-    if (MATCHER_EVENTS.has(ev)) g.matcher = '*';
-    groups[ev] = [g];
-  }
-  groups.PreToolUse = [
-    { matcher: WAITING_MATCHER, hooks: [{ type: 'command', command, async: true, timeout: 10 }] },
-    { matcher: GUARD_MATCHER, hooks: [{ type: 'command', command, timeout: 5 }] },
-  ];
-  return groups;
 }
 
 function write(settings: any): void {
@@ -143,11 +174,13 @@ function backup(): string | undefined {
 export function installHooks(srcHookJs: string): { backup?: string } {
   assertNotTestHome();
   deployHook(srcHookJs);
+  // monta tudo antes de tocar no arquivo: se faltar o node (Windows), nada é alterado
+  const groups = specs().map((s) => ({ s, group: { ...(s.matcher ? { matcher: s.matcher } : {}), hooks: [handler(s)] } }));
   const settings = readSettings();
   const bk = backup();
   stripOurs(settings);
   settings.hooks ??= {};
-  for (const [ev, groups] of Object.entries(ourGroups())) (settings.hooks[ev] ??= []).push(...groups);
+  for (const { s, group } of groups) (settings.hooks[s.ev] ??= []).push(group);
   write(settings);
   return { backup: bk };
 }
@@ -161,7 +194,11 @@ export function uninstallHooks(): void {
 
 export type HooksStatus = 'missing' | 'stale' | 'ok';
 
-/** 'stale' = instalados, mas diferentes do que esta versão instalaria (caminho antigo, eventos novos...). */
+/**
+ * 'stale' = instalados, mas diferentes do que esta versão instalaria (caminho antigo, eventos novos,
+ * executável que sumiu). O interpretador em si não entra na comparação: CLI e extensão podem achar
+ * nodes diferentes e ambos servem.
+ */
 export function hooksStatus(): HooksStatus {
   const hooks = readSettings().hooks ?? {};
   const installed: string[] = [];
@@ -169,16 +206,13 @@ export function hooksStatus(): HooksStatus {
     for (const g of Array.isArray(groups) ? groups : []) {
       for (const h of g.hooks ?? []) {
         if (!isOurs(h)) continue;
-        if (!interpreterExists(h.command)) return 'stale';
-        installed.push(JSON.stringify([ev, g.matcher ?? null, hookKey(h)]));
+        if (!launcherExists(h) || !targetsDeployed(h)) return 'stale';
+        installed.push(JSON.stringify([ev, g.matcher ?? null, !!h.async, h.timeout ?? null]));
       }
     }
   }
   if (!installed.length) return 'missing';
-  const expected: string[] = [];
-  for (const [ev, groups] of Object.entries(ourGroups())) {
-    for (const g of groups) for (const h of g.hooks) expected.push(JSON.stringify([ev, g.matcher ?? null, hookKey(h)]));
-  }
+  const expected = specs().map((s) => JSON.stringify([s.ev, s.matcher ?? null, s.async, s.timeout]));
   const same = installed.length === expected.length && expected.every((e) => installed.includes(e));
   return same ? 'ok' : 'stale';
 }

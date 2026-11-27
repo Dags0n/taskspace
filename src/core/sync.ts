@@ -1,8 +1,8 @@
-import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { commonGitDir, existsInHead, git, statusEntries } from './git';
 import { makeMatcher } from './patterns';
+import { copyTree } from './platform';
 
 /** Arquivos "pessoais" que acompanham o usuário em todo worktree (mesmo não commitados). */
 export const DEFAULT_PERSONAL = [
@@ -16,7 +16,7 @@ export const DEFAULT_PERSONAL = [
   '.env.*',
 ];
 
-/** Pastas de dependências clonadas (copy-on-write) do checkout principal. */
+/** Pastas de dependências copiadas do checkout principal (clone copy-on-write quando o disco suporta). */
 export const DEFAULT_DEPS = ['vendor', 'node_modules'];
 
 export interface DepCopy {
@@ -39,27 +39,8 @@ export interface SyncReport {
   /** mudanças locais da main que NÃO foram para a task */
   leftBehind: string[];
   deps: DepCopy[];
-}
-
-function cp(args: string[]): void {
-  execFileSync('cp', args, { stdio: ['ignore', 'ignore', 'pipe'] });
-}
-
-/**
- * Copia arquivo ou diretório. Tenta clone copy-on-write do APFS (`cp -c`): instantâneo e sem gastar disco.
- * Diretórios são copiados pelo conteúdo (`src/.`) para funcionar igual mesmo se o destino já existir.
- */
-export function cloneCopy(src: string, dst: string, isDir: boolean, allowFallback = true): 'clone' | 'copy' {
-  fs.mkdirSync(isDir ? dst : path.dirname(dst), { recursive: true });
-  const from = isDir ? `${src.replace(/\/+$/, '')}/.` : src;
-  try {
-    cp(['-c', '-R', '-p', from, dst]);
-    return 'clone';
-  } catch (e) {
-    if (!allowFallback) throw e;
-    cp(['-R', '-p', from, dst]);
-    return 'copy';
-  }
+  /** itens que não deu para copiar (ex.: link simbólico no Windows sem permissão) */
+  failed?: { path: string; error: string }[];
 }
 
 function escapeExclude(rel: string): string {
@@ -73,10 +54,9 @@ function excludeFile(repo: string): string {
 function stripBlock(text: string, tag: string): string {
   const begin = `# >>> taskspace ${tag}`;
   const end = `# <<< taskspace ${tag}`;
-  const lines = text.split('\n');
   const out: string[] = [];
   let skipping = false;
-  for (const l of lines) {
+  for (const l of text.split(/\r?\n/)) {
     if (l === begin) skipping = true;
     else if (l === end) skipping = false;
     else if (!skipping) out.push(l);
@@ -84,15 +64,15 @@ function stripBlock(text: string, tag: string): string {
   return out.join('\n');
 }
 
-/** info/exclude é compartilhado por todos os worktrees do repo; o bloco fica marcado com a task. */
 /** Linhas atuais do bloco da task (para acrescentar sem perder as anteriores). */
 function blockLines(text: string, tag: string): string[] {
-  const lines = text.split('\n');
+  const lines = text.split(/\r?\n/);
   const begin = lines.indexOf(`# >>> taskspace ${tag}`);
   const end = lines.indexOf(`# <<< taskspace ${tag}`);
   return begin >= 0 && end > begin ? lines.slice(begin + 1, end) : [];
 }
 
+/** info/exclude é compartilhado por todos os worktrees do repo; o bloco fica marcado com a task. */
 export function addExcludeBlock(repo: string, tag: string, rels: string[]): void {
   const file = excludeFile(repo);
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -109,7 +89,7 @@ export function removeExcludeBlock(repo: string, tag: string): void {
   if (!fs.existsSync(file)) return;
   const cur = fs.readFileSync(file, 'utf8');
   const next = stripBlock(cur, tag);
-  if (next !== cur) fs.writeFileSync(file, next);
+  if (next !== cur.replace(/\r\n/g, '\n')) fs.writeFileSync(file, next);
 }
 
 export interface PrepareOptions {
@@ -131,9 +111,18 @@ export function prepareWorktree(source: string, worktree: string, opts: PrepareO
     untrackedCopied: [],
     leftBehind: [],
     deps: [],
+    failed: [],
   };
   const depTargets: string[] = [];
   const toExclude: string[] = [];
+  // um item que falha (ex.: link simbólico no Windows) não pode derrubar a criação da task inteira
+  const attempt = (rel: string, fn: () => void) => {
+    try {
+      fn();
+    } catch (e: any) {
+      r.failed!.push({ path: rel, error: String(e?.message ?? e).trim() });
+    }
+  };
 
   for (const e of statusEntries(source, { ignored: true })) {
     const rel = e.path.replace(/\/+$/, '');
@@ -142,19 +131,23 @@ export function prepareWorktree(source: string, worktree: string, opts: PrepareO
     const dst = path.join(worktree, rel);
 
     if (e.x === '!') {
-      if (depNames.has(path.basename(rel))) depTargets.push(rel);
+      if (depNames.has(path.posix.basename(rel))) depTargets.push(rel);
       else if (isPersonal(rel)) {
-        cloneCopy(src, dst, isDir);
-        r.ignoredCopied.push(e.path);
+        attempt(rel, () => {
+          copyTree(src, dst, isDir);
+          r.ignoredCopied.push(e.path);
+        });
       }
       continue;
     }
 
     if (e.x === '?') {
       if (isPersonal(rel)) {
-        cloneCopy(src, dst, isDir);
-        toExclude.push(rel);
-        r.untrackedCopied.push(e.path);
+        attempt(rel, () => {
+          copyTree(src, dst, isDir);
+          toExclude.push(rel);
+          r.untrackedCopied.push(e.path);
+        });
       } else {
         r.leftBehind.push(`?? ${e.path}`);
       }
@@ -168,14 +161,16 @@ export function prepareWorktree(source: string, worktree: string, opts: PrepareO
       continue;
     }
 
-    cloneCopy(src, dst, false);
-    if (existsInHead(worktree, rel)) {
-      git(worktree, ['update-index', '--skip-worktree', '--', rel]);
-      r.personalModified.push(rel);
-    } else {
-      toExclude.push(rel);
-      r.personalNew.push(rel);
-    }
+    attempt(rel, () => {
+      copyTree(src, dst, false);
+      if (existsInHead(worktree, rel)) {
+        git(worktree, ['update-index', '--skip-worktree', '--', rel]);
+        r.personalModified.push(rel);
+      } else {
+        toExclude.push(rel);
+        r.personalNew.push(rel);
+      }
+    });
   }
 
   if (toExclude.length) addExcludeBlock(source, opts.excludeTag, toExclude);
@@ -184,10 +179,10 @@ export function prepareWorktree(source: string, worktree: string, opts: PrepareO
     for (const rel of depTargets) {
       const t0 = Date.now();
       try {
-        const method = cloneCopy(path.join(source, rel), path.join(worktree, rel), true, false);
+        const method = copyTree(path.join(source, rel), path.join(worktree, rel), true);
         r.deps.push({ path: rel, ms: Date.now() - t0, ok: true, method });
       } catch (e: any) {
-        r.deps.push({ path: rel, ms: Date.now() - t0, ok: false, error: String(e.stderr ?? e.message).trim() });
+        r.deps.push({ path: rel, ms: Date.now() - t0, ok: false, error: String(e?.stderr ?? e?.message ?? e).trim() });
       }
     }
   }

@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 520 300" font-family="var(--vscode-font-family, sans-serif)" font-size="15">
+  <style>
+    .box { fill: var(--vscode-editorWidget-background, #252526); stroke: var(--vscode-widget-border, #454545); stroke-width: 1.5 }
+    .txt { fill: var(--vscode-foreground, #ccc) }
+    .dim { fill: var(--vscode-descriptionForeground, #8b8b8b) }
+    .edit { fill: var(--vscode-charts-blue, #4c9aff) }
+    .ctx { fill: var(--vscode-descriptionForeground, #8b8b8b); opacity: .55 }
+    .arrow { stroke: var(--vscode-foreground, #ccc); stroke-width: 2.5; fill: none }
+  </style>
+  <rect class="box" x="16" y="40" width="190" height="220" rx="12"/>
+  <text class="dim" x="32" y="70">workspace</text>
+  <g transform="translate(32,92)">
+    <rect class="ctx" width="158" height="38" rx="8"/><text class="txt" x="14" y="25">api</text>
+    <rect class="ctx" y="50" width="158" height="38" rx="8"/><text class="txt" x="14" y="75">web</text>
+    <rect class="ctx" y="100" width="158" height="38" rx="8"/><text class="txt" x="14" y="125">docs</text>
+  </g>
+  <path class="arrow" d="M222 150 H292 M280 138 L294 150 L280 162"/>
+  <rect class="box" x="312" y="40" width="192" height="220" rx="12"/>
+  <text class="dim" x="328" y="70">task/login</text>
+  <g transform="translate(328,92)">
+    <rect class="edit" width="160" height="38" rx="8"/><text class="txt" x="14" y="25">✏️ api</text>
+    <rect class="edit" y="50" width="160" height="38" rx="8"/><text class="txt" x="14" y="75">✏️ web</text>
+    <rect class="ctx" y="100" width="160" height="38" rx="8"/><text class="txt" x="14" y="125">👁 docs</text>
+  </g>
+</svg>

@@ -1,5 +1,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { t } from './i18n';
 import { SESSIONS_DIR, pidAlive, readJson } from './paths';
 
 export type SessionStateName = 'idle' | 'working' | 'needs_input' | 'done' | 'error' | 'ended';
@@ -36,20 +37,56 @@ export const STATE_ICON: Record<SessionStateName, string> = {
   ended: '⚫',
 };
 
-export const STATE_LABEL: Record<SessionStateName, string> = {
-  idle: 'aguardando prompt',
-  working: 'trabalhando',
-  needs_input: 'precisa de você',
-  done: 'pronto',
-  error: 'erro',
-  ended: 'encerrada',
-};
+/** Rótulo traduzido na hora (o idioma só é conhecido depois que a extensão ativa). */
+export function stateLabel(state: SessionStateName): string {
+  switch (state) {
+    case 'idle':
+      return t('waiting for a prompt');
+    case 'working':
+      return t('working');
+    case 'needs_input':
+      return t('needs you');
+    case 'done':
+      return t('done');
+    case 'error':
+      return t('error');
+    default:
+      return t('ended');
+  }
+}
+
+/** O que cada estado quer dizer (tooltips). */
+export function stateHint(state: SessionStateName): string {
+  switch (state) {
+    case 'idle':
+      return t('The session is open and waiting for your first prompt.');
+    case 'working':
+      return t('Claude is working. You can switch to something else; you will be notified when it stops.');
+    case 'needs_input':
+      return t('Claude stopped and is waiting for you: a permission, a question or a plan to approve.');
+    case 'done':
+      return t('Claude finished its turn. Review the result or send the next prompt.');
+    case 'error':
+      return t('The turn ended with an error. Open the session to see what happened.');
+    default:
+      return t('The session was closed.');
+  }
+}
 
 /** Ferramentas que bloqueiam esperando o usuário (pergunta, aprovação de plano). */
-export const WAITING_TOOLS: Record<string, string> = {
-  AskUserQuestion: 'pergunta para você',
-  ExitPlanMode: 'plano aguardando aprovação',
-};
+export const WAITING_TOOLS = new Set(['AskUserQuestion', 'ExitPlanMode']);
+
+/**
+ * "needs" é gravado pelo hook como código (o hook não sabe o idioma da interface):
+ * tool:<ferramenta>, perm:<ferramenta>, ou o texto da notificação do próprio Claude.
+ */
+export function needsLabel(needs: string | undefined): string | undefined {
+  if (!needs) return undefined;
+  if (needs === 'tool:AskUserQuestion') return t('a question for you');
+  if (needs === 'tool:ExitPlanMode') return t('a plan waiting for approval');
+  if (needs.startsWith('perm:')) return t('permission: {0}', needs.slice(5));
+  return needs;
+}
 
 /** Notificações que significam "o Claude parou esperando o usuário". */
 const NEEDS_INPUT_NOTIFICATIONS = new Set([
@@ -97,14 +134,14 @@ export function applyEvent(cur: SessionState | undefined, input: any, now: numbe
       next.needs = undefined;
       break;
     case 'PreToolUse':
-      if (WAITING_TOOLS[input.tool_name]) {
+      if (WAITING_TOOLS.has(input.tool_name)) {
         next.state = 'needs_input';
-        next.needs = WAITING_TOOLS[input.tool_name];
+        next.needs = `tool:${input.tool_name}`;
       }
       break;
     case 'PermissionRequest':
       next.state = 'needs_input';
-      next.needs = `permissão: ${input.tool_name ?? 'ferramenta'}`;
+      next.needs = `perm:${input.tool_name ?? 'tool'}`;
       break;
     case 'Notification':
       if (NEEDS_INPUT_NOTIFICATIONS.has(input.notification_type)) {
@@ -119,7 +156,7 @@ export function applyEvent(cur: SessionState | undefined, input: any, now: numbe
       break;
     case 'StopFailure':
       next.state = 'error';
-      next.error = trunc(input.error ?? input.message ?? input.reason, 300) ?? 'falha';
+      next.error = trunc(input.error ?? input.message ?? input.reason, 300) ?? 'failure';
       break;
     case 'SessionEnd':
       next.state = 'ended';
@@ -160,7 +197,7 @@ export function listSessions(): SessionState[] {
     }
     if (s.state !== 'ended' && s.pid && !pidAlive(s.pid)) {
       s.state = 'ended';
-      s.endReason ??= 'processo encerrado';
+      s.endReason ??= 'process-exited';
     }
     res.push(s);
   }
@@ -177,7 +214,7 @@ export function isRelevant(s: SessionState, now = Date.now()): boolean {
 }
 
 export function sessionLabel(s: SessionState): string {
-  return s.title ?? s.firstPrompt ?? s.lastPrompt ?? '(sem prompt ainda)';
+  return s.title ?? s.firstPrompt ?? s.lastPrompt ?? t('(no prompt yet)');
 }
 
 export function timeAgo(ts: number, now = Date.now()): string {

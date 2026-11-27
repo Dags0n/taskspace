@@ -1,6 +1,8 @@
 import { execFileSync } from 'node:child_process';
 import * as path from 'node:path';
+import { t } from './i18n';
 import { realpathSafe } from './paths';
+import { HIDE } from './platform';
 
 export class GitError extends Error {}
 
@@ -10,10 +12,11 @@ export function git(cwd: string, args: string[]): string {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
       maxBuffer: 256 * 1024 * 1024,
+      ...HIDE,
     });
   } catch (e: any) {
     const detail = (e.stderr?.toString() || e.message || '').trim();
-    throw new GitError(`git ${args.join(' ')} (em ${cwd}) falhou: ${detail}`);
+    throw new GitError(t('git {0} failed (in {1}): {2}', args.join(' '), cwd, detail));
   }
 }
 

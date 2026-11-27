@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 520 300" font-family="var(--vscode-font-family, sans-serif)" font-size="15">
+  <style>
+    .box { fill: var(--vscode-editorWidget-background, #252526); stroke: var(--vscode-widget-border, #454545); stroke-width: 1.5 }
+    .txt { fill: var(--vscode-foreground, #ccc) }
+    .bar { fill: var(--vscode-descriptionForeground, #8b8b8b); opacity: .45 }
+    .pr { stroke: var(--vscode-charts-green, #3fb950); stroke-width: 3; fill: none }
+    .link { stroke: var(--vscode-charts-blue, #4c9aff); stroke-width: 2.5; fill: none; stroke-dasharray: 6 6 }
+  </style>
+  <g transform="translate(30,70)">
+    <rect class="box" width="190" height="160" rx="12"/>
+    <circle class="pr" cx="34" cy="38" r="7"/><circle class="pr" cx="34" cy="92" r="7"/><path class="pr" d="M34 45 V85"/>
+    <circle class="pr" cx="70" cy="92" r="7"/><path class="pr" d="M70 85 V60 q0 -16 -16 -16 h-6"/>
+    <text class="txt" x="96" y="43">api #12</text>
+    <rect class="bar" x="24" y="122" width="140" height="12" rx="6"/>
+  </g>
+  <g transform="translate(300,70)">
+    <rect class="box" width="190" height="160" rx="12"/>
+    <circle class="pr" cx="34" cy="38" r="7"/><circle class="pr" cx="34" cy="92" r="7"/><path class="pr" d="M34 45 V85"/>
+    <circle class="pr" cx="70" cy="92" r="7"/><path class="pr" d="M70 85 V60 q0 -16 -16 -16 h-6"/>
+    <text class="txt" x="96" y="43">web #34</text>
+    <rect class="bar" x="24" y="122" width="140" height="12" rx="6"/>
+  </g>
+  <path class="link" d="M222 150 C 255 110, 265 110, 298 150"/>
+</svg>

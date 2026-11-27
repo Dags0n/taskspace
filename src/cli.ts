@@ -1,13 +1,14 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { CLAUDE_SETTINGS, hooksStatus, installHooks, uninstallHooks } from './core/hooks';
-import { sendNotice, windowForWorkspace } from './core/ipc';
-import { isInside, pidAlive, realpathSafe } from './core/paths';
-import { STATE_ICON, STATE_LABEL, SessionState, isRelevant, listSessions, sessionLabel, timeAgo } from './core/sessions';
 import { listLocalChanges } from './core/bring';
 import { isRepoRoot } from './core/git';
+import { CLAUDE_SETTINGS, hooksStatus, installHooks, uninstallHooks } from './core/hooks';
+import { t } from './core/i18n';
+import { sendNotice, windowForWorkspace } from './core/ipc';
 import { formatSyncReport, syncMain } from './core/mainsync';
+import { isInside, pidAlive, realpathSafe } from './core/paths';
 import { finishTask, openPrs, prStatus, taskDiff } from './core/review';
+import { STATE_ICON, SessionState, isRelevant, listSessions, needsLabel, sessionLabel, stateLabel, timeAgo } from './core/sessions';
 import { SyncReport } from './core/sync';
 import {
   SourceFolder,
@@ -24,30 +25,32 @@ import {
   removeTask,
 } from './core/task';
 
-const HELP = `taskspace — tasks paralelas com worktrees
+function help(): string {
+  return t(`taskspace — parallel tasks with git worktrees
 
-  taskspace create <nome> (--from <arquivo.code-workspace> | --sources <json>) --edit repoA,repoB
+  taskspace create <name> (--from <file.code-workspace> | --sources <json>) --edit repoA,repoB
                    [--root <dir>] [--base <ref>] [--no-deps] [--options <json>]
   taskspace promote <task> <repo>
   taskspace check <task>
   taskspace inspect <task>
   taskspace remove <task> [--delete-branches] [--force] [--force-branches] [--wait-pid <pid>] [--notify]
-                   # --force: descarta mudanças não commitadas e ignora janela/sessões abertas
-                   # --force-branches: com --delete-branches, apaga mesmo branches com commits
-  taskspace local (<task> <repo> | --source <pasta>)   # o que está no working tree da main
-  taskspace bring <task> <repo> --items <json>          # leva esses itens para a task
+                   # --force: discard uncommitted changes and ignore open windows/sessions
+                   # --force-branches: with --delete-branches, delete branches even if they have commits
+  taskspace local (<task> <repo> | --source <folder>)   # what is in the main working tree
+  taskspace bring <task> <repo> --items <json>          # bring those items into the task
   taskspace diff <task> [--repo <repo>]
   taskspace prs <task> [--no-gh]
-  taskspace pr <task> [--title <título>] [--draft] [--allow-dirty]
+  taskspace pr <task> [--title <title>] [--draft] [--allow-dirty]
   taskspace finish <task> [--wait-pid <pid>] [--notify]
-  taskspace sync-main [pasta | --from <ws> | --sources <json> | --repos a,b] [--dry-run] [--branch <b>] [--include-busy]
-                   # checkout da branch padrão + pull --ff-only em cada repo (pula repos com Claude trabalhando)
+  taskspace sync-main [folder | --from <ws> | --sources <json> | --repos a,b] [--dry-run] [--branch <b>] [--include-busy]
+                   # checkout of the default branch + pull --ff-only in each repo (skips repos where Claude is working)
   taskspace list
   taskspace status [--watch] [--all]
   taskspace hooks install|uninstall|status
 
-  --json: saída para máquinas (última linha "@@RESULT <json>" ou "@@ERROR <json>")
-`;
+  --json: machine-readable output (last line "@@RESULT <json>" or "@@ERROR <json>")
+`);
+}
 
 const BOOLEAN_FLAGS = new Set([
   'force',
@@ -92,32 +95,33 @@ const str = (v: string | true | undefined) => (typeof v === 'string' ? v : undef
 
 function printSync(s: SyncReport | undefined): void {
   if (!s) return;
-  console.log(`     pessoais modificados (skip-worktree): ${list(s.personalModified)}`);
-  console.log(`     pessoais novos (info/exclude):        ${list(s.personalNew)}`);
-  console.log(`     ignorados copiados:                   ${list(s.ignoredCopied)}`);
-  if (s.untrackedCopied.length) console.log(`     não rastreados copiados:              ${list(s.untrackedCopied)}`);
-  if (s.leftBehind.length) console.log(`     ficaram só na main:                   ${list(s.leftBehind)}`);
+  console.log(`     ${t('personal, modified (skip-worktree):')} ${list(s.personalModified)}`);
+  console.log(`     ${t('personal, new (info/exclude):')} ${list(s.personalNew)}`);
+  console.log(`     ${t('ignored files copied:')} ${list(s.ignoredCopied)}`);
+  if (s.untrackedCopied.length) console.log(`     ${t('untracked files copied:')} ${list(s.untrackedCopied)}`);
+  if (s.leftBehind.length) console.log(`     ${t('left only in main:')} ${list(s.leftBehind)}`);
+  for (const f of s.failed ?? []) console.log(`     ${t('could not copy {0}: {1}', f.path, f.error)}`);
   for (const d of s.deps) {
     console.log(
       d.ok
-        ? `     deps ${d.path}: ${d.method} em ${(d.ms / 1000).toFixed(1)}s`
-        : `     deps ${d.path}: FALHOU (${d.error})`,
+        ? `     ${t('dependencies {0}: {1} in {2}s', d.path, d.method === 'clone' ? t('cloned') : t('copied'), (d.ms / 1000).toFixed(1))}`
+        : `     ${t('dependencies {0}: FAILED ({1})', d.path, d.error)}`,
     );
   }
 }
 
-function printTask(t: Task): void {
-  console.log(`Task ${t.id} — ${t.name}`);
-  console.log(`  pasta:     ${t.dir}`);
-  console.log(`  workspace: ${t.workspaceFile}`);
-  for (const r of t.repos) {
+function printTask(task: Task): void {
+  console.log(`Task ${task.id} — ${task.name}`);
+  console.log(`  ${t('folder:')}    ${task.dir}`);
+  console.log(`  ${t('workspace:')} ${task.workspaceFile}`);
+  for (const r of task.repos) {
     if (r.role === 'edit') {
       console.log(`  ✏️  ${r.id} → ${r.worktree} (${r.branch} @ ${r.base?.slice(0, 8)})`);
       printSync(r.sync);
     }
   }
-  const ctx = t.repos.filter((r) => r.role === 'context').map((r) => r.id);
-  console.log(`  👁  contexto (${ctx.length}): ${list(ctx)}`);
+  const ctx = task.repos.filter((r) => r.role === 'context').map((r) => r.id);
+  console.log(`  👁  ${t('context ({0}):', ctx.length)} ${list(ctx)}`);
 }
 
 function renderStatus(all: boolean): string {
@@ -129,31 +133,31 @@ function renderStatus(all: boolean): string {
     byTask.set(k, [...(byTask.get(k) ?? []), s]);
   }
   const line = (s: SessionState) => {
-    const what = s.needs ?? sessionLabel(s);
+    const what = needsLabel(s.needs) ?? sessionLabel(s);
     const where = s.cwd ? path.basename(s.cwd) : '?';
-    return `  ${STATE_ICON[s.state]} ${STATE_LABEL[s.state].padEnd(17)} ${timeAgo(s.updatedAt, now).padStart(5)}  ${where.padEnd(22)} ${what}  [${s.sessionId.slice(0, 8)}]`;
+    return `  ${STATE_ICON[s.state]} ${stateLabel(s.state).padEnd(19)} ${timeAgo(s.updatedAt, now).padStart(5)}  ${where.padEnd(22)} ${what}  [${s.sessionId.slice(0, 8)}]`;
   };
   const out: string[] = [];
-  for (const t of listTasks()) {
-    out.push(`TASK ${t.id}`);
-    const ss = byTask.get(t.id) ?? [];
-    out.push(...(ss.length ? ss.map(line) : ['  (nenhuma sessão)']));
-    byTask.delete(t.id);
+  for (const task of listTasks()) {
+    out.push(`TASK ${task.id}`);
+    const ss = byTask.get(task.id) ?? [];
+    out.push(...(ss.length ? ss.map(line) : [`  ${t('(no sessions)')}`]));
+    byTask.delete(task.id);
   }
   for (const [k, ss] of byTask) {
-    out.push(k ? `TASK ${k} (removida)` : 'FORA DE TASKS');
+    out.push(k ? t('TASK {0} (removed)', k) : t('OUTSIDE TASKS'));
     out.push(...ss.map(line));
   }
-  return out.join('\n') || '(nenhuma sessão registrada ainda)';
+  return out.join('\n') || t('(no sessions recorded yet)');
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** Espera a janela (extension host) fechar e as sessões do Claude da task terminarem. */
 async function waitForClose(task: Task, pid: number): Promise<void> {
-  log(`Esperando a janela da task fechar…`);
+  log(t("Waiting for the task's window to close…"));
   for (let i = 0; i < 150 && pidAlive(pid); i++) await sleep(200);
-  if (pidAlive(pid)) throw new Error('A janela da task não fechou (arquivos não salvos?). Feche-a e tente de novo.');
+  if (pidAlive(pid)) throw new Error(t("The task's window did not close (unsaved files?). Close it and try again."));
   for (let i = 0; i < 150 && activeSessions(task).length; i++) await sleep(200);
 }
 
@@ -164,9 +168,28 @@ async function notifyOutcome<T>(notify: boolean, okMessage: string, fn: () => Pr
     if (notify) sendNotice('info', `Taskspace: ${okMessage}`);
     return res;
   } catch (e: any) {
-    if (notify) sendNotice('error', `Taskspace: não concluído. ${e?.message ?? e}`);
+    if (notify) sendNotice('error', `Taskspace: ${t('not completed.')} ${e?.message ?? e}`);
     throw e;
   }
+}
+
+/** Repos onde um Claude está trabalhando (ou esperando você): o sync não troca a branch embaixo dele. */
+function busyRepos(repos: string[]): Map<string, string> {
+  const skip = new Map<string, string>();
+  for (const s of listSessions()) {
+    if ((s.state !== 'working' && s.state !== 'needs_input') || !s.cwd) continue;
+    const cwd = realpathSafe(s.cwd);
+    for (const r of repos) {
+      if (!isInside(cwd, realpathSafe(r))) continue;
+      skip.set(
+        r,
+        s.state === 'working'
+          ? t('Claude is working in this repo right now (session {0}; use --include-busy to include it)', s.sessionId.slice(0, 8))
+          : t('Claude is waiting for you in this repo (session {0}; use --include-busy to include it)', s.sessionId.slice(0, 8)),
+      );
+    }
+  }
+  return skip;
 }
 
 async function main(json: boolean): Promise<unknown> {
@@ -184,11 +207,11 @@ async function main(json: boolean): Promise<unknown> {
         sourceWorkspace = path.resolve(str(flags.from)!);
         sources = readWorkspaceFolders(sourceWorkspace);
       } else {
-        throw new Error(HELP);
+        throw new Error(help());
       }
-      if (!name || !edit) throw new Error(HELP);
+      if (!name || !edit) throw new Error(help());
       const extra = str(flags.options) ? JSON.parse(str(flags.options)!) : {};
-      const t = createTask({
+      const task = createTask({
         name,
         sources,
         edit: edit.split(',').map((s) => s.trim()).filter(Boolean),
@@ -203,48 +226,48 @@ async function main(json: boolean): Promise<unknown> {
       });
       if (!json) {
         console.log('');
-        printTask(t);
-        console.log(`\nAbra com: code "${t.workspaceFile}"`);
+        printTask(task);
+        console.log(`\n${t('Open it with: code "{0}"', task.workspaceFile)}`);
       }
-      return t;
+      return task;
     }
     case 'promote': {
       const [taskId, repoId] = pos;
-      if (!taskId || !repoId) throw new Error(HELP);
-      const t = getTask(taskId);
-      promoteRepo(t, repoId, { log });
-      if (!json) printTask(t);
-      return t;
+      if (!taskId || !repoId) throw new Error(help());
+      const task = getTask(taskId);
+      promoteRepo(task, repoId, { log });
+      if (!json) printTask(task);
+      return task;
     }
     case 'check': {
       const checks = checkTask(getTask(pos[0]));
       if (!json) {
         for (const c of checks) {
-          console.log(`${c.id}: ${c.ahead} commit(s) na branch, ${c.dirty.length} arquivo(s) não commitado(s)`);
+          console.log(t('{0}: {1} commit(s) on the branch, {2} uncommitted file(s)', c.id, c.ahead, c.dirty.length));
           for (const d of c.dirty) console.log(`   ${d}`);
         }
       }
       return checks;
     }
     case 'inspect': {
-      const t = getTask(pos[0]);
-      const res = { task: t, checks: checkTask(t), activeSessions: activeSessions(t), window: windowForWorkspace(t.workspaceFile) };
+      const task = getTask(pos[0]);
+      const res = { task, checks: checkTask(task), activeSessions: activeSessions(task), window: windowForWorkspace(task.workspaceFile) };
       if (!json) console.log(JSON.stringify(res, null, 2));
       return res;
     }
     case 'remove': {
-      const t = getTask(pos[0]);
-      return notifyOutcome(!!flags.notify, `Task "${t.id}" removida.`, async () => {
+      const task = getTask(pos[0]);
+      return notifyOutcome(!!flags.notify, t('Task "{0}" removed.', task.id), async () => {
         const waitPid = Number(str(flags['wait-pid']));
-        if (waitPid > 0) await waitForClose(t, waitPid);
-        removeTask(t, {
+        if (waitPid > 0) await waitForClose(task, waitPid);
+        removeTask(task, {
           force: !!flags.force,
           forceBranches: !!flags['force-branches'],
           deleteBranches: !!flags['delete-branches'],
           log,
         });
-        log(`Task ${t.id} removida.`);
-        return { removed: t.id };
+        log(t('Task {0} removed.', task.id));
+        return { removed: task.id };
       });
     }
     case 'local': {
@@ -253,11 +276,11 @@ async function main(json: boolean): Promise<unknown> {
       if (str(flags.source)) {
         source = path.resolve(str(flags.source)!);
       } else {
-        const t = getTask(pos[0]);
-        const r = t.repos.find((x) => x.id === pos[1]);
-        if (!r) throw new Error(`Repo "${pos[1]}" não faz parte da task ${t.id}.`);
+        const task = getTask(pos[0]);
+        const r = task.repos.find((x) => x.id === pos[1]);
+        if (!r) throw new Error(t('Repo "{0}" is not part of task {1}.', pos[1], task.id));
         source = r.source;
-        opts = { ...(t.options ?? {}) };
+        opts = { ...(task.options ?? {}) };
       }
       if (str(flags.options)) opts = { ...opts, ...JSON.parse(str(flags.options)!) };
       const items = listLocalChanges(source, opts);
@@ -272,17 +295,21 @@ async function main(json: boolean): Promise<unknown> {
     }
     case 'diff': {
       const res = taskDiff(getTask(pos[0]), str(flags.repo));
-      if (!json) for (const d of res) {
-        console.log(`${d.id} (base ${d.base.slice(0, 8)}): ${d.files.length} arquivo(s)`);
-        for (const f of d.files) console.log(`   ${f.status} ${f.oldPath ? `${f.oldPath} → ` : ''}${f.path}`);
+      if (!json) {
+        for (const d of res) {
+          console.log(t('{0} (base {1}): {2} file(s)', d.id, d.base.slice(0, 8), d.files.length));
+          for (const f of d.files) console.log(`   ${f.status} ${f.oldPath ? `${f.oldPath} → ` : ''}${f.path}`);
+        }
       }
       return res;
     }
     case 'prs': {
       const res = prStatus(getTask(pos[0]), !flags['no-gh']);
-      if (!json) for (const s of res) {
-        const pr = s.pr ? `PR #${s.pr.number} ${s.pr.isDraft ? 'rascunho' : s.pr.state} ${s.pr.url}` : 'sem PR';
-        console.log(`${s.id}: ${s.ahead} commit(s), ${s.dirty.length} não commitado(s), ${pr}`);
+      if (!json) {
+        for (const s of res) {
+          const pr = s.pr ? `PR #${s.pr.number} ${s.pr.isDraft ? t('draft') : s.pr.state} ${s.pr.url}` : t('no PR');
+          console.log(t('{0}: {1} commit(s), {2} uncommitted, {3}', s.id, s.ahead, s.dirty.length, pr));
+        }
       }
       return res;
     }
@@ -292,13 +319,13 @@ async function main(json: boolean): Promise<unknown> {
       return res;
     }
     case 'finish': {
-      const t = getTask(pos[0]);
-      return notifyOutcome(!!flags.notify, `Task "${t.id}" finalizada.`, async () => {
+      const task = getTask(pos[0]);
+      return notifyOutcome(!!flags.notify, t('Task "{0}" finished.', task.id), async () => {
         const waitPid = Number(str(flags['wait-pid']));
-        if (waitPid > 0) await waitForClose(t, waitPid);
-        finishTask(t, { log });
-        log(`Task ${t.id} finalizada.`);
-        return { finished: t.id };
+        if (waitPid > 0) await waitForClose(task, waitPid);
+        finishTask(task, { log });
+        log(t('Task {0} finished.', task.id));
+        return { finished: task.id };
       });
     }
     case 'sync-main': {
@@ -316,26 +343,12 @@ async function main(json: boolean): Promise<unknown> {
           .sort();
       }
       repos = repos.filter((r) => isRepoRoot(r));
-      if (!repos.length) throw new Error('Nenhum repositório git encontrado.');
-
-      // Não troca a branch embaixo de um Claude que está trabalhando (ou esperando você) naquele repo.
-      const skip = new Map<string, string>();
-      if (!flags['include-busy']) {
-        for (const s of listSessions()) {
-          if ((s.state !== 'working' && s.state !== 'needs_input') || !s.cwd) continue;
-          const cwd = realpathSafe(s.cwd);
-          for (const r of repos) {
-            if (isInside(cwd, realpathSafe(r))) {
-              skip.set(r, `Claude ${s.state === 'working' ? 'trabalhando' : 'esperando você'} nesse repo agora (sessão ${s.sessionId.slice(0, 8)}; use --include-busy para incluir)`);
-            }
-          }
-        }
-      }
+      if (!repos.length) throw new Error(t('No git repository found.'));
       const dryRun = !!flags['dry-run'];
       const results = await syncMain(repos, {
         branch: str(flags.branch),
         dryRun,
-        skip,
+        skip: flags['include-busy'] ? new Map() : busyRepos(repos),
         onResult: (r) => json && log(`${r.status === 'ok' ? '✔' : r.status === 'skipped' ? '⏸' : '✖'} ${r.id}: ${r.message}`),
       });
       if (!json) {
@@ -348,7 +361,7 @@ async function main(json: boolean): Promise<unknown> {
     case 'list': {
       const ts = listTasks();
       if (!json) {
-        if (!ts.length) console.log('(nenhuma task)');
+        if (!ts.length) console.log(t('(no tasks)'));
         ts.forEach(printTask);
       }
       return ts;
@@ -367,17 +380,17 @@ async function main(json: boolean): Promise<unknown> {
       const sub = pos[0];
       if (sub === 'install') {
         const { backup } = installHooks(path.join(__dirname, 'hook.js'));
-        log(`Hooks instalados em ${CLAUDE_SETTINGS}${backup ? `\nBackup: ${backup}` : ''}`);
+        log(t('Hooks installed in {0}', CLAUDE_SETTINGS) + (backup ? `\n${t('Backup: {0}', backup)}` : ''));
       } else if (sub === 'uninstall') {
         uninstallHooks();
-        log('Hooks do Taskspace removidos.');
+        log(t('Taskspace hooks removed.'));
       } else {
         log(hooksStatus());
       }
       return hooksStatus();
     }
     default:
-      console.log(HELP);
+      console.log(help());
       return undefined;
   }
 }

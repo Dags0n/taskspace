@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 520 300">
+  <style>
+    .box { fill: var(--vscode-editorWidget-background, #252526); stroke: var(--vscode-widget-border, #454545); stroke-width: 1.5 }
+    .bar { fill: var(--vscode-descriptionForeground, #8b8b8b); opacity: .45 }
+    .blue { fill: var(--vscode-charts-blue, #4c9aff) }
+    .yellow { fill: var(--vscode-charts-yellow, #f5c542) }
+    .green { fill: var(--vscode-charts-green, #3fb950) }
+  </style>
+  <rect class="box" x="60" y="36" width="400" height="228" rx="14"/>
+  <g transform="translate(92,78)">
+    <circle class="blue" cx="12" cy="12" r="11"/><rect class="bar" x="40" y="4" width="220" height="16" rx="8"/><rect class="bar" x="276" y="4" width="48" height="16" rx="8"/>
+    <circle class="yellow" cx="12" cy="74" r="11"/><rect class="bar" x="40" y="66" width="180" height="16" rx="8"/><rect class="bar" x="236" y="66" width="88" height="16" rx="8"/>
+    <circle class="green" cx="12" cy="136" r="11"/><rect class="bar" x="40" y="128" width="200" height="16" rx="8"/><rect class="bar" x="256" y="128" width="68" height="16" rx="8"/>
+  </g>
+  <g transform="translate(418,40)">
+    <circle class="yellow" cx="18" cy="18" r="18"/>
+    <path d="M18 8 a7 7 0 0 1 7 7 v6 l3 3 h-20 l3 -3 v-6 a7 7 0 0 1 7 -7 z M15 27 a3 3 0 0 0 6 0 z" fill="#1f2430"/>
+  </g>
+</svg>

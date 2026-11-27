@@ -1,0 +1,413 @@
+// Testes de ponta a ponta da CLI e do hook (rodam em Linux, macOS e Windows).
+// Cada teste cria repos git de verdade numa pasta temporária; nada fora dela é tocado.
+import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const CLI = path.join(ROOT, 'dist', 'cli.js');
+const HOOK = path.join(ROOT, 'dist', 'hook.js');
+const FAKE_GH = path.join(ROOT, 'test', 'fake-gh.mjs');
+
+function sandbox() {
+  const R = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'tsk-')));
+  const gitcfg = path.join(R, 'gitconfig');
+  fs.writeFileSync(gitcfg, '[user]\n\tname = Test\n\temail = test@example.com\n[core]\n\tautocrlf = false\n[init]\n\tdefaultBranch = main\n');
+  const env = {
+    ...process.env,
+    TASKSPACE_HOME: path.join(R, 'home'),
+    TASKSPACE_CLAUDE_SETTINGS: path.join(R, 'claude-settings.json'),
+    TASKSPACE_GH: FAKE_GH,
+    FAKE_GH_STATE: path.join(R, 'prs.json'),
+    TASKSPACE_LANG: 'en',
+    GIT_CONFIG_GLOBAL: gitcfg,
+    GIT_CONFIG_NOSYSTEM: '1',
+  };
+  const run = (cmd, args, o = {}) =>
+    execFileSync(cmd, args, {
+      env: o.fullEnv ?? { ...env, ...(o.env ?? {}) },
+      encoding: 'utf8',
+      cwd: o.cwd,
+      input: o.input,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+  const git = (dir, ...a) => run('git', ['-C', dir, ...a]).trim();
+  const cli = (...a) => run(process.execPath, [CLI, ...a]);
+  const parse = (out) => JSON.parse(out.split(/\r?\n/).find((l) => l.startsWith('@@RESULT ')).slice(9));
+  const cliJson = (...a) => parse(run(process.execPath, [CLI, ...a, '--json']));
+  const cliJsonEnv = (extra, ...a) => parse(run(process.execPath, [CLI, ...a, '--json'], { env: extra }));
+  const cliErr = (...a) => {
+    try {
+      run(process.execPath, [CLI, ...a]);
+    } catch (e) {
+      return `${e.stdout ?? ''}${e.stderr ?? ''}`;
+    }
+    assert.fail(`expected failure: taskspace ${a.join(' ')}`);
+  };
+  const hook = (input, extra = {}) => run(process.execPath, [HOOK], { input: JSON.stringify(input), env: extra });
+  const write = (file, content, append = false) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    if (append) fs.appendFileSync(file, content);
+    else fs.writeFileSync(file, content);
+  };
+  const commit = (dir, msg) => {
+    git(dir, 'add', '-A');
+    git(dir, 'commit', '-qm', msg);
+  };
+  const repo = (name, files = { 'f.txt': 'a\nb\nc\n', '.gitignore': 'vendor/\n.env\n', 'CLAUDE.md': '# claude\n' }) => {
+    const remote = path.join(R, 'remotes', `${name}.git`);
+    fs.mkdirSync(remote, { recursive: true });
+    run('git', ['init', '-q', '--bare', '-b', 'main', remote]);
+    const dir = path.join(R, 'proj', name);
+    fs.mkdirSync(dir, { recursive: true });
+    run('git', ['init', '-q', '-b', 'main', dir]);
+    for (const [f, c] of Object.entries(files)) write(path.join(dir, f), c);
+    commit(dir, 'init');
+    git(dir, 'remote', 'add', 'origin', remote);
+    git(dir, 'push', '-q', '-u', 'origin', 'main');
+    git(dir, 'remote', 'set-head', 'origin', 'main');
+    return dir;
+  };
+  /** commit direto no remoto, como se fosse de outra pessoa */
+  const remoteCommit = (name, line) => {
+    const p = path.join(R, 'pushers', name);
+    if (!fs.existsSync(p)) run('git', ['clone', '-q', path.join(R, 'remotes', `${name}.git`), p]);
+    write(path.join(p, 'f.txt'), `${line}\n`, true);
+    commit(p, `remote ${line}`);
+    git(p, 'push', '-q', 'origin', 'main');
+  };
+  const sources = (...dirs) => JSON.stringify(dirs.map((d) => ({ id: path.basename(d), path: d })));
+  const create = (name, dirs, edit, extra = {}) =>
+    cliJson('create', name, '--sources', sources(...dirs), '--edit', edit, '--options', JSON.stringify({ root: path.join(R, 'tasks'), withDeps: false, ...extra }));
+  const branchExists = (dir, b) => {
+    try {
+      git(dir, 'show-ref', '--verify', '--quiet', `refs/heads/${b}`);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const prs = () => JSON.parse(fs.readFileSync(env.FAKE_GH_STATE, 'utf8'));
+  const setPrs = (list) => fs.writeFileSync(env.FAKE_GH_STATE, JSON.stringify(list));
+  const cleanup = () => {
+    try {
+      fs.rmSync(R, { recursive: true, force: true, maxRetries: 3 });
+    } catch {
+      /* Windows às vezes segura arquivos do git; a pasta é temporária */
+    }
+  };
+  return { R, env, run, git, cli, cliJson, cliJsonEnv, cliErr, hook, write, commit, repo, remoteCommit, create, branchExists, prs, setPrs, cleanup };
+}
+
+test('create: personal files and dependencies come along and never dirty the worktree', (t) => {
+  const s = sandbox();
+  t.after(s.cleanup);
+  const api = s.repo('api');
+  const web = s.repo('web');
+  const ctx = s.repo('ctx');
+  s.write(path.join(api, '.mcp.json'), '{}'); // pessoal, não rastreado (nem ignorado)
+  s.write(path.join(api, 'CLAUDE.md'), 'personal\n', true); // pessoal, rastreado e modificado
+  s.write(path.join(api, '.env'), 'S=1\n'); // pessoal, ignorado
+  s.write(path.join(api, 'vendor', 'pkg', 'a.php'), '<?php'); // dependência
+  s.write(path.join(api, 'notes.txt'), 'wip'); // não pessoal: fica só na main
+
+  const task = s.create('T1', [api, web, ctx], 'api,web', { withDeps: true });
+  const wt = path.join(task.dir, 'api');
+  assert.equal(s.git(wt, 'status', '--porcelain'), '');
+  assert.ok(fs.existsSync(path.join(wt, '.mcp.json')));
+  assert.ok(fs.existsSync(path.join(wt, '.env')));
+  assert.match(fs.readFileSync(path.join(wt, 'CLAUDE.md'), 'utf8'), /personal/);
+  assert.ok(fs.existsSync(path.join(wt, 'vendor', 'pkg', 'a.php')));
+  assert.ok(!fs.existsSync(path.join(wt, 'notes.txt')));
+  const api0 = task.repos.find((r) => r.id === 'api');
+  assert.equal(api0.sync.deps[0].ok, true);
+  assert.deepEqual(api0.sync.leftBehind, ['?? notes.txt']);
+  assert.deepEqual(s.cliJson('check', 't1').map((c) => c.dirty.length), [0, 0]);
+  // a ordem das pastas do workspace: editáveis primeiro (a 1ª é onde o Claude roda)
+  const ws = JSON.parse(fs.readFileSync(task.workspaceFile, 'utf8'));
+  assert.deepEqual(ws.folders.map((f) => f.name), ['✏️ api', '✏️ web', '👁 ctx']);
+  // as instruções da task para o agente
+  assert.match(fs.readFileSync(path.join(task.dir, 'CLAUDE.md'), 'utf8'), /Context repos \(read-only\)/);
+});
+
+test('create: ~ in tasksRoot expands to the home folder', (t) => {
+  const s = sandbox();
+  t.after(s.cleanup);
+  const api = s.repo('api');
+  const fakeHome = path.join(s.R, 'fakehome');
+  fs.mkdirSync(fakeHome);
+  const out = s.run(process.execPath, [CLI, 'create', 'Tilde', '--sources', JSON.stringify([{ id: 'api', path: api }]), '--edit', 'api', '--options', '{"root":"~/tasks","withDeps":false}', '--json'], {
+    env: { HOME: fakeHome, USERPROFILE: fakeHome },
+  });
+  assert.match(out, /@@RESULT/);
+  assert.ok(fs.existsSync(path.join(fakeHome, 'tasks', 'tilde', 'api')));
+});
+
+test('remove: personal files changed by the task block removal; --force never deletes branches with commits', (t) => {
+  const s = sandbox();
+  t.after(s.cleanup);
+  const api = s.repo('api');
+  const task = s.create('T1', [api], 'api', {});
+  const wt = path.join(task.dir, 'api');
+  s.write(path.join(api, 'CLAUDE.md'), 'personal\n', true);
+  // o arquivo pessoal só é pessoal se estava modificado na main ao criar; recria a task para pegar isso
+  s.cli('remove', 't1', '--delete-branches');
+  const task2 = s.create('T1', [api], 'api', {});
+  const wt2 = path.join(task2.dir, 'api');
+  s.write(path.join(wt2, 'CLAUDE.md'), 'changed by the task\n', true);
+  assert.match(s.cli('check', 't1'), /P {2}CLAUDE\.md/);
+  assert.match(s.cliErr('remove', 't1'), /uncommitted changes/);
+
+  s.write(path.join(wt2, 'f.txt'), 'x\n', true);
+  s.git(wt2, 'commit', '-qam', 'task commit');
+  assert.match(s.cliErr('remove', 't1', '--force', '--delete-branches'), /Branches with commits/);
+  s.cli('remove', 't1', '--force');
+  assert.ok(s.branchExists(api, 'task/t1'), 'branch with commits must survive --force');
+  assert.ok(!fs.existsSync(wt));
+});
+
+test('remove: a branch with commits stays protected even after its worktree is gone', (t) => {
+  const s = sandbox();
+  t.after(s.cleanup);
+  const api = s.repo('api');
+  const task = s.create('T2', [api], 'api');
+  const wt = path.join(task.dir, 'api');
+  s.write(path.join(wt, 'f.txt'), 'y\n', true);
+  s.git(wt, 'commit', '-qam', 'c2');
+  s.git(api, 'worktree', 'remove', '--force', wt); // simula uma remoção que parou no meio
+  assert.match(s.cliErr('remove', 't2', '--delete-branches'), /Branches with commits/);
+  assert.ok(s.branchExists(api, 'task/t2'));
+  s.cli('remove', 't2', '--delete-branches', '--force-branches');
+  assert.ok(!s.branchExists(api, 'task/t2'));
+});
+
+test('bring: applies only the local diff, whatever the user git config; pinned files stay out of commits', (t) => {
+  const s = sandbox();
+  t.after(s.cleanup);
+  const web = s.repo('web');
+  s.write(path.join(web, 'f.txt'), 'wip\n', true);
+  const task = s.create('T3', [web], 'web');
+  const wt = path.join(task.dir, 'web');
+  const weird = path.join(s.R, 'weird-gitconfig');
+  fs.writeFileSync(weird, fs.readFileSync(s.env.GIT_CONFIG_GLOBAL, 'utf8') + '[diff]\n\tnoprefix = true\n\tmnemonicPrefix = true\n[color]\n\tdiff = always\n');
+  const res = s.cliJsonEnv({ GIT_CONFIG_GLOBAL: weird }, 'bring', 't3', 'web', '--items', '[{"path":"f.txt","kind":"modified"}]');
+  assert.deepEqual(res.applied, ['f.txt']);
+  assert.match(fs.readFileSync(path.join(wt, 'f.txt'), 'utf8'), /wip\n$/);
+
+  s.write(path.join(web, 'notes', 'mine.txt'), 'note');
+  const res2 = s.cliJson('bring', 't3', 'web', '--items', '[{"path":"notes/mine.txt","kind":"untracked","personal":true}]');
+  assert.deepEqual(res2.personal, ['notes/mine.txt']);
+  assert.ok(fs.existsSync(path.join(wt, 'notes', 'mine.txt')));
+  assert.doesNotMatch(s.git(wt, 'status', '--porcelain'), /mine\.txt/);
+});
+
+test('bring: merges when main moved on, and reports real conflicts', (t) => {
+  const s = sandbox();
+  t.after(s.cleanup);
+  const lines = Array.from({ length: 10 }, (_, i) => `${i + 1}`).join('\n') + '\n';
+  const api = s.repo('api', { 'm.txt': lines, 'c.txt': lines });
+  const task = s.create('T4', [api], 'api');
+  const wt = path.join(task.dir, 'api');
+  const edit = (file, from, to) => fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace(`${from}\n`, `${to}\n`));
+  // a main anda depois da task: muda a linha 7 de m e a 9 de c; depois a alteração local na linha 10
+  edit(path.join(api, 'm.txt'), '7', '7-main');
+  edit(path.join(api, 'c.txt'), '9', '9-main');
+  s.commit(api, 'main moves on');
+  edit(path.join(api, 'm.txt'), '10', '10-local');
+  edit(path.join(api, 'c.txt'), '10', '10-local');
+  const res = s.cliJson('bring', 't4', 'api', '--items', '[{"path":"m.txt","kind":"modified"},{"path":"c.txt","kind":"modified"}]');
+  assert.deepEqual(res.applied, ['m.txt']);
+  assert.deepEqual(res.conflicts, ['c.txt']);
+  const m = fs.readFileSync(path.join(wt, 'm.txt'), 'utf8');
+  assert.match(m, /^7$/m, 'the task keeps its own line 7');
+  assert.match(m, /^10-local$/m);
+  assert.match(fs.readFileSync(path.join(wt, 'c.txt'), 'utf8'), /^<<<<<<< /m);
+});
+
+test('PRs: linked to each other, no duplicate after a squash merge, $ in names kept, finish rules', (t) => {
+  const s = sandbox();
+  t.after(s.cleanup);
+  const api = s.repo('api');
+  const web = s.repo('web');
+  const task = s.create('T5', [api, web], 'api,web');
+  for (const r of ['api', 'web']) {
+    s.write(path.join(task.dir, r, 'f.txt'), `${r}\n`, true);
+    s.git(path.join(task.dir, r), 'commit', '-qam', `t5 ${r}`);
+  }
+  s.cli('pr', 't5', '--title', 'T5');
+  let list = s.prs();
+  assert.equal(list.length, 2);
+  assert.match(list.find((p) => p.repo === 'api').body, /Org\/web#1/);
+  assert.match(list.find((p) => p.repo === 'web').body, /Org\/api#1/);
+  assert.equal(s.branchExists(path.join(s.R, 'remotes', 'api.git'), 'task/t5'), true);
+
+  // api foi mergeado com squash; web ganha mais um commit e roda "Criar PRs" de novo
+  list.find((p) => p.repo === 'api').state = 'MERGED';
+  s.setPrs(list);
+  s.write(path.join(task.dir, 'web', 'f.txt'), 'more\n', true);
+  s.git(path.join(task.dir, 'web'), 'commit', '-qam', 'more web');
+  s.cli('pr', 't5');
+  assert.equal(s.prs().length, 2, 'no duplicate PR for the merged repo');
+
+  assert.match(s.cliErr('finish', 't5'), /still open/);
+  list = s.prs();
+  for (const p of list) {
+    p.state = 'MERGED';
+    p.headRefOid = s.git(path.join(task.dir, p.repo), 'rev-parse', 'HEAD');
+  }
+  s.setPrs(list);
+  s.cli('finish', 't5');
+  assert.ok(!s.branchExists(api, 'task/t5'));
+  assert.ok(!s.branchExists(web, 'task/t5'));
+
+  // nome com "$$" não pode virar padrão de substituição no corpo do PR
+  const ctx = s.repo('ctx');
+  const t2 = s.create('Cost $$ fix', [ctx], 'ctx');
+  s.write(path.join(t2.dir, 'ctx', 'f.txt'), 'q\n', true);
+  s.git(path.join(t2.dir, 'ctx'), 'commit', '-qam', 'cost');
+  s.cli('pr', 'cost-fix');
+  s.cli('pr', 'cost-fix');
+  assert.match(s.prs().find((p) => p.repo === 'ctx').body, /Cost \$\$ fix/);
+});
+
+test('sync-main: dry run, then updates only what is safe', (t) => {
+  const s = sandbox();
+  t.after(s.cleanup);
+  const up = s.repo('a-uptodate');
+  const behind = s.repo('b-behind');
+  const feature = s.repo('c-feature');
+  const diverged = s.repo('d-diverged');
+  const noop = s.repo('e-noop');
+  s.remoteCommit('b-behind', 'r1');
+  s.remoteCommit('b-behind', 'r2');
+  s.git(feature, 'checkout', '-q', '-b', 'feature');
+  s.write(path.join(feature, 'other.txt'), 'wip'); // não rastreado: vai junto na troca
+  s.write(path.join(diverged, 'f.txt'), 'local\n', true);
+  s.commit(diverged, 'local');
+  s.remoteCommit('d-diverged', 'remote');
+  // commit local não enviado + alteração sem commit no mesmo arquivo, nada novo no remoto: pull é no-op
+  s.write(path.join(noop, 'f.txt'), 'local\n', true);
+  s.commit(noop, 'local only');
+  s.write(path.join(noop, 'f.txt'), 'uncommitted\n', true);
+
+  const repos = [up, behind, feature, diverged, noop].join(',');
+  const dry = s.cliJson('sync-main', '--repos', repos, '--dry-run');
+  const by = Object.fromEntries(dry.map((r) => [r.id, r]));
+  assert.equal(by['a-uptodate'].status, 'ok');
+  assert.equal(by['b-behind'].newCommits, 2);
+  assert.equal(by['c-feature'].from, 'feature');
+  assert.equal(by['d-diverged'].status, 'problem');
+  assert.equal(by['e-noop'].status, 'ok');
+  assert.equal(s.git(feature, 'branch', '--show-current'), 'feature', 'dry run changes nothing');
+
+  s.cliJson('sync-main', '--repos', repos);
+  assert.match(fs.readFileSync(path.join(behind, 'f.txt'), 'utf8'), /r2/);
+  assert.equal(s.git(feature, 'branch', '--show-current'), 'main');
+  assert.ok(fs.existsSync(path.join(feature, 'other.txt')));
+});
+
+test('sync-main: skips repos where Claude is working', (t) => {
+  const s = sandbox();
+  t.after(s.cleanup);
+  const busy = s.repo('busy');
+  s.hook({ hook_event_name: 'UserPromptSubmit', session_id: 'busy1', cwd: busy, prompt: 'x' });
+  const [res] = s.cliJson('sync-main', '--repos', busy, '--dry-run');
+  assert.equal(res.status, 'skipped');
+  const [res2] = s.cliJson('sync-main', '--repos', busy, '--dry-run', '--include-busy');
+  assert.equal(res2.status, 'ok');
+});
+
+test('hooks: install, status and uninstall keep the user settings', (t) => {
+  const s = sandbox();
+  t.after(s.cleanup);
+  const settings = s.env.TASKSPACE_CLAUDE_SETTINGS;
+  fs.writeFileSync(settings, JSON.stringify({ model: 'x', hooks: { Stop: [{ hooks: [{ type: 'command', command: 'echo mine' }] }] } }));
+  s.cli('hooks', 'install');
+  assert.equal(s.cli('hooks', 'status').trim().split(/\r?\n/).pop(), 'ok');
+  const d = JSON.parse(fs.readFileSync(settings, 'utf8'));
+  assert.equal(d.model, 'x');
+  const all = Object.values(d.hooks).flatMap((gs) => gs.flatMap((g) => g.hooks));
+  assert.ok(all.some((h) => h.command === 'echo mine'), "the user's own hook is kept");
+  const ours = all.filter((h) => [h.command, ...(h.args ?? [])].join(' ').includes('--taskspace-hook'));
+  assert.equal(ours.length, 12);
+  if (process.platform === 'win32') assert.ok(ours.every((h) => Array.isArray(h.args)), 'Windows uses the exec form');
+  s.cli('hooks', 'uninstall');
+  const after = JSON.parse(fs.readFileSync(settings, 'utf8'));
+  assert.deepEqual(after.hooks, { Stop: [{ hooks: [{ type: 'command', command: 'echo mine' }] }] });
+
+  const env = { ...s.env };
+  delete env.TASKSPACE_CLAUDE_SETTINGS;
+  assert.throws(() => s.run(process.execPath, [CLI, 'hooks', 'install'], { fullEnv: env }), /test mode/);
+});
+
+test('session status: questions and permissions mark "needs you"; races keep the newest state', async (t) => {
+  const s = sandbox();
+  t.after(s.cleanup);
+  const file = path.join(s.env.TASKSPACE_HOME, 'sessions', 'q1.json');
+  const state = () => JSON.parse(fs.readFileSync(file, 'utf8'));
+  const ev = (e) => s.hook({ session_id: 'q1', cwd: s.R, ...e });
+  ev({ hook_event_name: 'UserPromptSubmit', prompt: 'do it' });
+  assert.equal(state().state, 'working');
+  ev({ hook_event_name: 'PreToolUse', tool_name: 'AskUserQuestion' });
+  assert.equal(state().state, 'needs_input');
+  assert.equal(state().needs, 'tool:AskUserQuestion');
+  ev({ hook_event_name: 'PostToolUse', tool_name: 'AskUserQuestion' });
+  ev({ hook_event_name: 'Notification', notification_type: 'permission_prompt', message: 'Claude needs your permission' });
+  assert.equal(state().state, 'needs_input');
+  ev({ hook_event_name: 'Stop', last_assistant_message: 'All done' });
+  assert.equal(state().state, 'done');
+
+  const run = (input) =>
+    new Promise((resolve) => {
+      const p = spawn(process.execPath, [HOOK], { env: s.env });
+      p.on('close', resolve);
+      p.stdin.end(JSON.stringify(input));
+    });
+  for (let i = 0; i < 15; i++) {
+    await Promise.all([
+      run({ hook_event_name: 'PostToolUse', session_id: 'race', cwd: s.R, tool_name: 'Bash' }),
+      run({ hook_event_name: 'Stop', session_id: 'race', cwd: s.R }),
+    ]);
+    const st = JSON.parse(fs.readFileSync(path.join(s.env.TASKSPACE_HOME, 'sessions', 'race.json'), 'utf8'));
+    assert.ok((st.lastEvent === 'Stop' && st.state === 'done') || (st.lastEvent === 'PostToolUse' && st.state === 'working'), JSON.stringify(st));
+  }
+  assert.deepEqual(fs.readdirSync(path.join(s.env.TASKSPACE_HOME, 'sessions')).filter((f) => f.endsWith('.lock')), []);
+});
+
+test('edit guard: blocks context repos and main checkouts, allows the task worktree', (t) => {
+  const s = sandbox();
+  t.after(s.cleanup);
+  const api = s.repo('api');
+  const ctx = s.repo('ctx');
+  fs.mkdirSync(path.join(ctx, '..hidden'));
+  const task = s.create('T6', [api, ctx], 'api');
+  const wt = path.join(task.dir, 'api');
+  const pre = (file, tool = 'Write', cwd = wt) =>
+    s.hook({ hook_event_name: 'PreToolUse', session_id: 'g', cwd, tool_name: tool, tool_input: file ? { file_path: file } : {} });
+  assert.match(pre(path.join(ctx, '..hidden', 'x.txt')), /CONTEXT repo/);
+  assert.match(pre(path.join(api, 'f.txt'), 'Edit'), /MAIN checkout/);
+  assert.equal(pre(path.join(wt, 'f.txt'), 'Edit'), '');
+  assert.equal(pre('f.txt', 'Edit'), '');
+  assert.match(pre(undefined, 'EnterWorktree'), /already runs inside/);
+  assert.equal(pre(path.join(api, 'f.txt'), 'Edit', api), '', 'sessions outside tasks are never blocked');
+});
+
+test('notices: --notify turns the outcome of a windowless removal into a notice', (t) => {
+  const s = sandbox();
+  t.after(s.cleanup);
+  const api = s.repo('api');
+  const task = s.create('T7', [api], 'api');
+  const notices = path.join(s.env.TASKSPACE_HOME, 'notices');
+  const read = () => (fs.existsSync(notices) ? fs.readdirSync(notices).map((f) => fs.readFileSync(path.join(notices, f), 'utf8')).join('\n') : '');
+  s.write(path.join(task.dir, 'api', 'dirty.txt'), 'x');
+  s.cliErr('remove', 't7', '--notify');
+  assert.match(read(), /not completed/);
+  fs.rmSync(notices, { recursive: true, force: true });
+  fs.rmSync(path.join(task.dir, 'api', 'dirty.txt'));
+  s.cli('remove', 't7', '--notify', '--delete-branches');
+  assert.match(read(), /removed/);
+});

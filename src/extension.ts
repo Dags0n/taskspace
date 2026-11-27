@@ -4,22 +4,26 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
+import { BringReport, LocalItem, kindLabel } from './core/bring';
 import { ghPath } from './core/github';
-import { deployHook, hooksStatus, installHooks, uninstallHooks } from './core/hooks';
-import { BringReport, KIND_LABEL, LocalItem } from './core/bring';
-import { RepoSyncResult, formatSyncReport } from './core/mainsync';
-import { RepoDiff, RepoPrStatus, finishBlockers } from './core/review';
+import { HooksStatus, deployHook, hooksStatus, installHooks, uninstallHooks } from './core/hooks';
+import { setLanguage, t } from './core/i18n';
 import { WindowInfo, claimNotices, listWindows, registerWindow, sendRequest, takeRequests, unregisterWindow } from './core/ipc';
+import { RepoSyncResult, formatSyncReport } from './core/mainsync';
 import { NOTICES_DIR, REQUESTS_DIR, SESSIONS_DIR, TASKSPACE_HOME, TASKS_INDEX_DIR, WINDOWS_DIR, isInside, realpathSafe } from './core/paths';
+import { HIDE, systemNotify, toPosix } from './core/platform';
+import { RepoDiff, RepoPrStatus, finishBlockers } from './core/review';
 import {
   STATE_ICON,
-  STATE_LABEL,
   STATE_PRIORITY,
   SessionState,
   SessionStateName,
   isRelevant,
   listSessions,
+  needsLabel,
   sessionLabel,
+  stateHint,
+  stateLabel,
   timeAgo,
 } from './core/sessions';
 import { SourceFolder, Task, TaskRepo, findTaskForPath, listTasks, slugify } from './core/task';
@@ -27,7 +31,9 @@ import { SourceFolder, Task, TaskRepo, findTaskForPath, listTasks, slugify } fro
 const windowId = crypto.randomUUID();
 let cliPath = '';
 let hookSrc = '';
+let walkthroughId = '';
 let output: vscode.OutputChannel;
+let extCtx: vscode.ExtensionContext;
 
 // ---------- utilitários ----------
 
@@ -52,21 +58,23 @@ function sessionUri(id: string): vscode.Uri {
 
 function gitAsync(cwd: string, args: string[]): Promise<string> {
   return new Promise((resolve, reject) =>
-    execFile('git', ['-C', cwd, ...args], { maxBuffer: 32 * 1024 * 1024 }, (err, stdout) =>
+    execFile('git', ['-C', cwd, ...args], { maxBuffer: 32 * 1024 * 1024, ...HIDE }, (err, stdout) =>
       err ? reject(err) : resolve(stdout),
     ),
   );
 }
 
+function cliEnv(): NodeJS.ProcessEnv {
+  return { ...process.env, ELECTRON_RUN_AS_NODE: '1', TASKSPACE_LANG: vscode.env.language };
+}
+
 /**
- * Roda a CLI num processo separado (o próprio Electron em modo node): criar worktrees e clonar
+ * Roda a CLI num processo separado (o próprio Electron em modo node): criar worktrees e copiar
  * dependências leva segundos e não pode travar o extension host (onde também roda a extensão do Claude).
  */
 function runCli(args: string[], onLine?: (line: string) => void): Promise<any> {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [cliPath, ...args, '--json'], {
-      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
-    });
+    const child = spawn(process.execPath, [cliPath, ...args, '--json'], { env: cliEnv(), ...HIDE });
     let buf = '';
     let stderr = '';
     let result: any;
@@ -77,7 +85,7 @@ function runCli(args: string[], onLine?: (line: string) => void): Promise<any> {
       buf += d;
       let i: number;
       while ((i = buf.indexOf('\n')) >= 0) {
-        const line = buf.slice(0, i);
+        const line = buf.slice(0, i).replace(/\r$/, '');
         buf = buf.slice(i + 1);
         if (line.startsWith('@@RESULT ')) result = JSON.parse(line.slice(9));
         else if (line.startsWith('@@ERROR ')) error = JSON.parse(line.slice(8));
@@ -91,7 +99,7 @@ function runCli(args: string[], onLine?: (line: string) => void): Promise<any> {
     child.on('error', reject);
     child.on('close', (code) => {
       if (error) reject(new Error(error));
-      else if (code !== 0) reject(new Error(stderr.trim() || `taskspace saiu com código ${code}`));
+      else if (code !== 0) reject(new Error(stderr.trim() || t('taskspace exited with code {0}', code ?? '?')));
       else resolve(result);
     });
   });
@@ -109,9 +117,25 @@ function settings() {
   };
 }
 
+/** Dica mostrada uma vez, com "Não mostrar de novo". */
+async function tip(key: string, message: string, ...actions: string[]): Promise<string | undefined> {
+  if (extCtx.globalState.get(`tip.${key}`)) return undefined;
+  const DONT = t("Don't show again");
+  const pick = await vscode.window.showInformationMessage(message, ...actions, DONT);
+  if (pick === DONT) await extCtx.globalState.update(`tip.${key}`, true);
+  return pick === DONT ? undefined : pick;
+}
+
+function openWalkthrough(): Thenable<unknown> {
+  return vscode.commands.executeCommand('workbench.action.openWalkthrough', walkthroughId, false);
+}
+
 // ---------- árvore ----------
 
+type PrSummary = { number: number; state: string; isDraft: boolean; url: string };
+
 type Node =
+  | { kind: 'hint'; hint: 'hooks' | 'create' | 'help' }
   | { kind: 'task'; task: Task; sessions: SessionState[] }
   | { kind: 'loose'; sessions: SessionState[] }
   | { kind: 'session'; session: SessionState; task?: Task }
@@ -123,18 +147,36 @@ class TasksProvider implements vscode.TreeDataProvider<Node> {
   tasks: Task[] = [];
   sessions: SessionState[] = [];
   windows: WindowInfo[] = [];
+  hooks: HooksStatus = 'ok';
   private summaries = new Map<string, { text: string; at: number }>();
   private pending = new Set<string>();
-  private prs = new Map<string, { pr?: { number: number; state: string; isDraft: boolean; url: string }; at: number }>();
+  private prs = new Map<string, { pr?: PrSummary; at: number }>();
   private prPending = new Set<string>();
   private fireTimer: NodeJS.Timeout | undefined;
+
+  reload(): void {
+    this.tasks = listTasks();
+    this.sessions = listSessions().filter((s) => isRelevant(s));
+    this.windows = listWindows();
+    try {
+      this.hooks = hooksStatus();
+    } catch {
+      this.hooks = 'missing';
+    }
+    this.emitter.fire(undefined);
+  }
 
   clearPrCache(): void {
     this.prs.clear();
   }
 
+  private fireSoon(): void {
+    clearTimeout(this.fireTimer);
+    this.fireTimer = setTimeout(() => this.emitter.fire(undefined), 100);
+  }
+
   /** PR da branch do worktree (via gh, assíncrono, cache de 60s). Sem gh/login: fica sem PR. */
-  prInfo(r: TaskRepo): { number: number; state: string; isDraft: boolean; url: string } | undefined {
+  prInfo(r: TaskRepo): PrSummary | undefined {
     const wt = r.worktree;
     if (!wt || !r.branch) return undefined;
     const cached = this.prs.get(wt);
@@ -143,9 +185,9 @@ class TasksProvider implements vscode.TreeDataProvider<Node> {
       execFile(
         ghPath(),
         ['pr', 'list', '--head', r.branch, '--state', 'all', '--json', 'number,state,isDraft,url', '--limit', '10'],
-        { cwd: wt, env: { ...process.env, GH_PROMPT_DISABLED: '1', GH_NO_UPDATE_NOTIFIER: '1' } },
+        { cwd: wt, env: { ...process.env, GH_PROMPT_DISABLED: '1', GH_NO_UPDATE_NOTIFIER: '1' }, ...HIDE },
         (err, stdout) => {
-          let pr: { number: number; state: string; isDraft: boolean; url: string } | undefined;
+          let pr: PrSummary | undefined;
           if (!err) {
             try {
               const list = JSON.parse(stdout || '[]');
@@ -164,20 +206,8 @@ class TasksProvider implements vscode.TreeDataProvider<Node> {
     return cached?.pr;
   }
 
-  reload(): void {
-    this.tasks = listTasks();
-    this.sessions = listSessions().filter((s) => isRelevant(s));
-    this.windows = listWindows();
-    this.emitter.fire(undefined);
-  }
-
-  private fireSoon(): void {
-    clearTimeout(this.fireTimer);
-    this.fireTimer = setTimeout(() => this.emitter.fire(undefined), 100);
-  }
-
   /** Resumo do git do worktree (assíncrono, com cache de 15s). */
-  private repoSummary(r: TaskRepo): string | undefined {
+  private repoSummary(r: TaskRepo): { commits: number; changed: number } | undefined {
     const wt = r.worktree;
     if (!wt) return undefined;
     const cached = this.summaries.get(wt);
@@ -190,25 +220,30 @@ class TasksProvider implements vscode.TreeDataProvider<Node> {
         .then(([ahead, st]) => {
           const commits = Number(ahead.trim()) || 0;
           const changed = st.split('\n').filter(Boolean).length;
-          this.summaries.set(wt, { text: `${commits} commit(s) · ${changed} alterado(s)`, at: Date.now() });
+          this.summaries.set(wt, { text: JSON.stringify({ commits, changed }), at: Date.now() });
         })
-        .catch(() => this.summaries.set(wt, { text: 'worktree indisponível', at: Date.now() }))
+        .catch(() => this.summaries.set(wt, { text: '', at: Date.now() }))
         .finally(() => {
           this.pending.delete(wt);
           this.fireSoon();
         });
     }
-    return cached?.text;
+    return cached?.text ? JSON.parse(cached.text) : undefined;
   }
 
   getChildren(node?: Node): Node[] {
     if (!node) {
-      const nodes: Node[] = this.tasks.map((t) => ({
-        kind: 'task' as const,
-        task: t,
-        sessions: this.sessions.filter((s) => s.taskId === t.id),
-      }));
-      const loose = this.sessions.filter((s) => !s.taskId || !this.tasks.some((t) => t.id === s.taskId));
+      const nodes: Node[] = [];
+      if (this.hooks !== 'ok') nodes.push({ kind: 'hint', hint: 'hooks' });
+      if (!this.tasks.length) nodes.push({ kind: 'hint', hint: 'create' }, { kind: 'hint', hint: 'help' });
+      nodes.push(
+        ...this.tasks.map((task) => ({
+          kind: 'task' as const,
+          task,
+          sessions: this.sessions.filter((s) => s.taskId === task.id),
+        })),
+      );
+      const loose = this.sessions.filter((s) => !s.taskId || !this.tasks.some((task) => task.id === s.taskId));
       if (loose.length) nodes.push({ kind: 'loose', sessions: loose });
       return nodes;
     }
@@ -223,49 +258,122 @@ class TasksProvider implements vscode.TreeDataProvider<Node> {
   }
 
   getTreeItem(node: Node): vscode.TreeItem {
-    if (node.kind === 'task') {
-      const t = node.task;
-      const top = STATE_PRIORITY.find((p) => p !== 'ended' && node.sessions.some((s) => s.state === p));
-      const edits = t.repos.filter((r) => r.role === 'edit').length;
-      const open = this.windows.some((w) => w.workspaceFile && realpathSafe(w.workspaceFile) === realpathSafe(t.workspaceFile));
-      const item = new vscode.TreeItem(`${top ? STATE_ICON[top] + ' ' : ''}${t.name}`, vscode.TreeItemCollapsibleState.Expanded);
-      item.description = `${edits} ✏️ · ${t.repos.length - edits} 👁${isThisWindow(t) ? ' · esta janela' : open ? ' · aberta' : ''}`;
+    switch (node.kind) {
+      case 'hint':
+        return this.hintItem(node.hint);
+      case 'task':
+        return this.taskItem(node.task, node.sessions);
+      case 'loose': {
+        const item = new vscode.TreeItem(t('Sessions outside tasks'), vscode.TreeItemCollapsibleState.Collapsed);
+        item.description = String(node.sessions.filter((s) => s.state !== 'ended').length);
+        item.tooltip = t('Claude sessions that are not inside a task (for example, in your main workspace). Status is tracked here too.');
+        item.iconPath = new vscode.ThemeIcon('comment-discussion');
+        return item;
+      }
+      case 'repo':
+        return this.repoItem(node);
+      default:
+        return this.sessionItem(node.session);
+    }
+  }
+
+  private hintItem(hint: 'hooks' | 'create' | 'help'): vscode.TreeItem {
+    if (hint === 'hooks') {
+      const stale = this.hooks === 'stale';
+      const item = new vscode.TreeItem(stale ? t('Update Claude Code hooks') : t('Turn on session status'), vscode.TreeItemCollapsibleState.None);
+      item.description = stale ? t('outdated') : t('off');
+      item.iconPath = new vscode.ThemeIcon('warning', new vscode.ThemeColor('list.warningForeground'));
       item.tooltip = new vscode.MarkdownString(
-        `**${t.name}** (\`${t.id}\`)\n\n` +
-          t.repos.map((r) => (r.role === 'edit' ? `- ✏️ ${r.id} — \`${r.branch}\`` : `- 👁 ${r.id}`)).join('\n') +
-          `\n\n\`${t.dir}\``,
+        t(
+          'Taskspace adds small hooks to **~/.claude/settings.json** (a daily backup is kept) so it can:\n\n- show whether each Claude session is working, done or waiting for you;\n- block edits outside the task (context repos and main checkouts).\n\nClick to install. You can remove them any time with **Taskspace: Remove Claude Code hooks**.',
+        ),
       );
-      item.contextValue = 'task';
+      item.command = { command: 'taskspace.installHooks', title: t('Install hooks') };
       return item;
     }
-    if (node.kind === 'loose') {
-      const item = new vscode.TreeItem('Sessões fora de tasks', vscode.TreeItemCollapsibleState.Collapsed);
-      item.description = String(node.sessions.filter((s) => s.state !== 'ended').length);
+    if (hint === 'create') {
+      const item = new vscode.TreeItem(t('Create your first task…'), vscode.TreeItemCollapsibleState.None);
+      item.description = t('an isolated copy of this workspace');
+      item.iconPath = new vscode.ThemeIcon('add');
+      item.tooltip = new vscode.MarkdownString(
+        t(
+          'A task is an isolated copy of the folders open in this window:\n\n- ✏️ **editable repos** get their own git worktree and a `task/<name>` branch;\n- 👁 **context repos** stay as they are, read-only, so Claude still sees the whole system.\n\nEach task opens in its own window, so several Claude sessions can work in parallel without stepping on each other.',
+        ),
+      );
+      item.command = { command: 'taskspace.newTask', title: t('New Task') };
       return item;
     }
-    if (node.kind === 'repo') {
-      const r = node.repo;
-      const item = new vscode.TreeItem(`✏️ ${r.id}`, vscode.TreeItemCollapsibleState.None);
-      const pr = this.prInfo(r);
-      const prText = pr
-        ? `PR #${pr.number} ${pr.state === 'MERGED' ? 'mergeado ✓' : pr.state === 'CLOSED' ? 'fechado' : pr.isDraft ? 'rascunho' : 'aberto'}`
-        : undefined;
-      item.description = [r.branch, this.repoSummary(r), prText].filter(Boolean).join(' · ');
-      item.tooltip = `${r.worktree}\n\nClique para ver as alterações`;
-      item.contextValue = pr ? 'repo.pr' : 'repo';
-      item.command = { command: 'taskspace.showChanges', title: 'Ver alterações', arguments: [node] };
-      return item;
-    }
-    const s = node.session;
-    const item = new vscode.TreeItem(`${STATE_ICON[s.state]} ${sessionLabel(s)}`, vscode.TreeItemCollapsibleState.None);
-    item.description = `${s.needs ?? STATE_LABEL[s.state]} · ${timeAgo(s.updatedAt)}`;
+    const item = new vscode.TreeItem(t('How Taskspace works'), vscode.TreeItemCollapsibleState.None);
+    item.iconPath = new vscode.ThemeIcon('question');
+    item.tooltip = t('Open the step-by-step guide.');
+    item.command = { command: 'taskspace.gettingStarted', title: t('Getting started') };
+    return item;
+  }
+
+  private taskItem(task: Task, sessions: SessionState[]): vscode.TreeItem {
+    const top = STATE_PRIORITY.find((p) => p !== 'ended' && sessions.some((s) => s.state === p));
+    const edits = task.repos.filter((r) => r.role === 'edit');
+    const contexts = task.repos.filter((r) => r.role === 'context');
+    const here = isThisWindow(task);
+    const open = this.windows.some((w) => w.workspaceFile && realpathSafe(w.workspaceFile) === realpathSafe(task.workspaceFile));
+    const item = new vscode.TreeItem(`${top ? STATE_ICON[top] + ' ' : ''}${task.name}`, vscode.TreeItemCollapsibleState.Expanded);
+    item.description = [`${edits.length} ✏️ · ${contexts.length} 👁`, here ? t('this window') : open ? t('open') : ''].filter(Boolean).join(' · ');
     const md = new vscode.MarkdownString();
-    md.appendMarkdown(`**${STATE_LABEL[s.state]}**${s.needs ? ` — ${s.needs}` : ''}\n\n`);
-    if (s.lastPrompt) md.appendMarkdown(`**Último prompt:** ${s.lastPrompt}\n\n`);
-    if (s.lastMessage) md.appendMarkdown(`**Claude:** ${s.lastMessage}\n\n`);
-    if (s.cwd) md.appendMarkdown(`\`${s.cwd}\``);
+    md.appendMarkdown(`**${task.name}** · \`task/${task.id}\`\n\n`);
+    if (top) md.appendMarkdown(`${STATE_ICON[top]} ${stateHint(top)}\n\n`);
+    md.appendMarkdown(`${t('**Editable** (worktrees):')} ${edits.map((r) => r.id).join(', ') || '-'}\n\n`);
+    md.appendMarkdown(`${t('**Context** (read-only):')} ${contexts.map((r) => r.id).join(', ') || '-'}\n\n`);
+    md.appendMarkdown(`\`${task.dir}\`\n\n---\n\n`);
+    md.appendMarkdown(
+      here
+        ? t('This is the window of this task. Right-click for: bring files from main, review changes, create PRs, finish or remove.')
+        : t('Click the window icon to open the task. Right-click for: promote a repo, bring files from main, review changes, create PRs, finish or remove.'),
+    );
     item.tooltip = md;
-    item.command = { command: 'taskspace.openSession', title: 'Ir para a sessão', arguments: [s] };
+    item.contextValue = 'task';
+    return item;
+  }
+
+  private repoItem(node: { task: Task; repo: TaskRepo }): vscode.TreeItem {
+    const r = node.repo;
+    const item = new vscode.TreeItem(`✏️ ${r.id}`, vscode.TreeItemCollapsibleState.None);
+    const pr = this.prInfo(r);
+    const sum = this.repoSummary(r);
+    const prText = pr
+      ? pr.state === 'MERGED'
+        ? t('PR #{0} merged ✓', pr.number)
+        : pr.state === 'CLOSED'
+          ? t('PR #{0} closed', pr.number)
+          : pr.isDraft
+            ? t('PR #{0} draft', pr.number)
+            : t('PR #{0} open', pr.number)
+      : undefined;
+    const sumText = sum ? t('{0} commit(s) · {1} changed', sum.commits, sum.changed) : undefined;
+    item.description = [r.branch, sumText, prText].filter(Boolean).join(' · ');
+    const md = new vscode.MarkdownString();
+    md.appendMarkdown(`**${r.id}** · \`${r.branch}\`\n\n`);
+    if (sum) md.appendMarkdown(`${t('{0} commit(s) on the task branch, {1} file(s) not committed yet.', sum.commits, sum.changed)}\n\n`);
+    if (prText) md.appendMarkdown(`${prText}\n\n`);
+    md.appendMarkdown(`\`${r.worktree}\`\n\n---\n\n`);
+    md.appendMarkdown(t('Click to review the changes. Icons: ⬇ bring files from main · diff · open the PR on GitHub.'));
+    item.tooltip = md;
+    item.contextValue = pr ? 'repo.pr' : 'repo';
+    item.iconPath = new vscode.ThemeIcon('repo');
+    item.command = { command: 'taskspace.showChanges', title: t('Review changes'), arguments: [node] };
+    return item;
+  }
+
+  private sessionItem(s: SessionState): vscode.TreeItem {
+    const item = new vscode.TreeItem(`${STATE_ICON[s.state]} ${sessionLabel(s)}`, vscode.TreeItemCollapsibleState.None);
+    item.description = `${needsLabel(s.needs) ?? stateLabel(s.state)} · ${timeAgo(s.updatedAt)}`;
+    const md = new vscode.MarkdownString();
+    md.appendMarkdown(`**${stateLabel(s.state)}**${s.needs ? ` — ${needsLabel(s.needs)}` : ''}\n\n${stateHint(s.state)}\n\n`);
+    if (s.lastPrompt) md.appendMarkdown(`${t('**Last prompt:**')} ${s.lastPrompt}\n\n`);
+    if (s.lastMessage) md.appendMarkdown(`${t('**Claude:**')} ${s.lastMessage}\n\n`);
+    if (s.cwd) md.appendMarkdown(`\`${s.cwd}\`\n\n`);
+    if (s.state !== 'ended') md.appendMarkdown(`---\n\n${t('Click to jump to this session.')}`);
+    item.tooltip = md;
+    item.command = { command: 'taskspace.openSession', title: t('Go to session'), arguments: [s] };
     return item;
   }
 }
@@ -273,7 +381,7 @@ class TasksProvider implements vscode.TreeDataProvider<Node> {
 // ---------- ações ----------
 
 async function openSession(s: SessionState, tasks: Task[]): Promise<void> {
-  const task = s.taskId ? tasks.find((t) => t.id === s.taskId) : undefined;
+  const task = s.taskId ? tasks.find((x) => x.id === s.taskId) : undefined;
   if (task && !isThisWindow(task)) {
     // Sessão de outra janela: pede para a janela da task abrir a aba e traz essa janela para frente.
     sendRequest({ type: 'focus-session', workspaceFile: task.workspaceFile, sessionId: s.sessionId });
@@ -284,7 +392,7 @@ async function openSession(s: SessionState, tasks: Task[]): Promise<void> {
   const here = task || (s.cwd && folders.some((f) => isInside(realpathSafe(s.cwd!), realpathSafe(f.uri.fsPath))));
   if (!here) {
     // Abrir aqui uma sessão que já está aberta em outra janela misturaria as mensagens.
-    void vscode.window.showInformationMessage(`Essa sessão é de outra janela (${s.cwd ?? 'pasta desconhecida'}). Abra-a por lá.`);
+    void vscode.window.showInformationMessage(t('This session belongs to another window ({0}). Open it from there.', s.cwd ?? '?'));
     return;
   }
   await vscode.env.openExternal(sessionUri(s.sessionId));
@@ -292,8 +400,8 @@ async function openSession(s: SessionState, tasks: Task[]): Promise<void> {
 
 /** Pastas que viram a base da task: as do workspace atual (ou as originais, se esta janela já for uma task). */
 function currentSources(): SourceFolder[] {
-  const t = currentTask();
-  if (t) return t.repos.map((r) => ({ id: r.id, path: r.source }));
+  const task = currentTask();
+  if (task) return task.repos.map((r) => ({ id: r.id, path: r.source }));
   return (vscode.workspace.workspaceFolders ?? [])
     .filter((f) => f.uri.scheme === 'file')
     .map((f) => ({ id: path.basename(f.uri.fsPath), path: f.uri.fsPath }));
@@ -302,18 +410,24 @@ function currentSources(): SourceFolder[] {
 async function newTask(): Promise<void> {
   const sources = currentSources();
   if (!sources.length) {
-    void vscode.window.showErrorMessage('Taskspace: abra o workspace com os seus repositórios primeiro.');
+    const OPEN = t('Open Folder…');
+    const pick = await vscode.window.showWarningMessage(
+      t('Taskspace creates a task from the folders open in this window. Open your repositories first (one folder, or several in a multi-root workspace).'),
+      OPEN,
+    );
+    if (pick === OPEN) await vscode.commands.executeCommand('workbench.action.files.openFolder');
     return;
   }
-  const existing = new Set(listTasks().map((t) => t.id));
+  const existing = new Set(listTasks().map((x) => x.id));
   const name = await vscode.window.showInputBox({
-    title: 'Nova task (1/2): nome',
-    prompt: 'Vira o nome da pasta e da branch (task/<nome>) em cada repo editável',
-    placeHolder: 'ex.: login social',
+    title: t('New task (1/3): name'),
+    prompt: t('Used for the task folder and for the task/<name> branch in each editable repo'),
+    placeHolder: t('e.g. social login'),
+    ignoreFocusOut: true,
     validateInput: (v) => {
       const id = slugify(v);
-      if (!id) return 'Digite um nome';
-      if (existing.has(id)) return `Já existe a task "${id}"`;
+      if (!id) return t('Type a name');
+      if (existing.has(id)) return t('A task named "{0}" already exists', id);
       return undefined;
     },
   });
@@ -323,27 +437,28 @@ async function newTask(): Promise<void> {
   const infos = await Promise.all(
     sources.map(async (s) => {
       try {
-        const [branch, st] = await Promise.all([
-          gitAsync(s.path, ['branch', '--show-current']),
-          gitAsync(s.path, ['status', '--porcelain']),
-        ]);
-        return { s, branch: branch.trim() || '(detached)', local: st.split('\n').filter(Boolean).length };
+        const [branch, st] = await Promise.all([gitAsync(s.path, ['branch', '--show-current']), gitAsync(s.path, ['status', '--porcelain'])]);
+        return { s, branch: branch.trim() || t('(detached)'), local: st.split('\n').filter(Boolean).length };
       } catch {
         return { s, branch: undefined, local: 0 };
       }
     }),
   );
+  const repos = infos.filter((i) => i.branch !== undefined);
+  if (!repos.length) {
+    void vscode.window.showWarningMessage(t('None of the folders in this window is a git repository.'));
+    return;
+  }
   const picks = await vscode.window.showQuickPick(
-    infos
-      .filter((i) => i.branch !== undefined)
-      .map((i) => ({
-        label: i.s.id,
-        description: i.branch,
-        detail: i.local ? `${i.local} mudança(s) local(is) na main: no próximo passo você escolhe o que levar` : undefined,
-      })),
+    repos.map((i) => ({
+      label: i.s.id,
+      description: i.branch,
+      detail: i.local ? t('{0} local change(s) in main: you choose what to bring in the next step', i.local) : undefined,
+      picked: repos.length === 1,
+    })),
     {
-      title: `Nova task (2/2): repos editáveis de "${id}"`,
-      placeHolder: 'Marque os repos que a task vai alterar; os outros entram como contexto (só leitura)',
+      title: t('New task (2/3): editable repos for "{0}"', id),
+      placeHolder: t('Check the repos this task will change. The others stay as read-only context.'),
       canPickMany: true,
       ignoreFocusOut: true,
     },
@@ -351,7 +466,6 @@ async function newTask(): Promise<void> {
   if (!picks?.length) return;
 
   const opts = settings();
-
   // Passo 3: o que está no working tree da main desses repos e não vai sozinho para a task
   const groups = (
     await Promise.all(
@@ -370,13 +484,13 @@ async function newTask(): Promise<void> {
   ).filter((g) => g.items.length);
   let bring: Record<string, LocalItem[]> | undefined;
   if (groups.length) {
-    bring = await pickLocalChanges(groups, `Nova task (3/3): levar mudanças da main para "${id}"?`, false);
+    bring = await pickLocalChanges(groups, t('New task (3/3): bring changes from main into "{0}"?', id), false);
     if (bring === undefined) return;
   }
 
   try {
     const task: Task = await vscode.window.withProgress(
-      { location: vscode.ProgressLocation.Notification, title: `Taskspace: criando "${id}"` },
+      { location: vscode.ProgressLocation.Notification, title: t('Taskspace: creating "{0}"', id) },
       (progress) =>
         runCli(
           [
@@ -392,19 +506,26 @@ async function newTask(): Promise<void> {
           (line) => progress.report({ message: line }),
         ),
     );
-    const failedDeps = task.repos.flatMap((r) => (r.sync?.deps ?? []).filter((d) => !d.ok).map((d) => `${r.id}/${d.path}`));
-    const bringIssues = task.repos.flatMap((r) => [
-      ...(r.brought?.conflicts ?? []).map((f) => `${r.id}/${f} (conflito)`),
-      ...(r.brought?.failed ?? []).map((f) => `${r.id}/${f.path} (${f.error})`),
+    const failed = task.repos.flatMap((r) => [
+      ...(r.sync?.deps ?? []).filter((d) => !d.ok).map((d) => `${r.id}/${d.path}`),
+      ...(r.sync?.failed ?? []).map((f) => `${r.id}/${f.path}`),
+      ...(r.brought?.failed ?? []).map((f) => `${r.id}/${f.path}`),
     ]);
-    const notes = [
-      bringIssues.length ? `Atenção ao trazer da main: ${bringIssues.join(', ')}.` : '',
-      failedDeps.length ? `Falha ao clonar dependências: ${failedDeps.join(', ')} (instale na task).` : '',
-    ].filter(Boolean);
-    if (notes.length) void vscode.window.showWarningMessage(`Task "${id}" criada. ${notes.join(' ')}`);
+    const conflicts = task.repos.flatMap((r) => (r.brought?.conflicts ?? []).map((f) => `${r.id}/${f}`));
+    if (failed.length || conflicts.length) {
+      const parts = [
+        conflicts.length ? t('Conflicts to resolve (<<<<<<< markers): {0}.', conflicts.join(', ')) : '',
+        failed.length ? t('Could not copy: {0} (see the Taskspace output).', failed.join(', ')) : '',
+      ].filter(Boolean);
+      void vscode.window.showWarningMessage(t('Task "{0}" created. {1}', id, parts.join(' ')));
+    }
     await vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(task.workspaceFile), { forceNewWindow: true });
+    void tip(
+      'afterCreate',
+      t('Task "{0}" opened in a new window. Start Claude there; its status shows up in this panel, and you get notified when it needs you.', id),
+    );
   } catch (e: any) {
-    void vscode.window.showErrorMessage(`Taskspace: não consegui criar a task. ${e.message}`);
+    void vscode.window.showErrorMessage(t('Taskspace: could not create the task. {0}', e.message));
   }
 }
 
@@ -413,45 +534,47 @@ async function newTask(): Promise<void> {
 async function syncMainCmd(): Promise<void> {
   const sources = currentSources();
   if (!sources.length) {
-    void vscode.window.showErrorMessage('Taskspace: abra o workspace com os seus repositórios primeiro.');
+    void vscode.window.showWarningMessage(t('Open the folders with your repositories first.'));
     return;
   }
   let dry: RepoSyncResult[];
   try {
     dry = await vscode.window.withProgress(
-      { location: vscode.ProgressLocation.Notification, title: 'Taskspace: conferindo a branch padrão dos repos (simulação)' },
+      { location: vscode.ProgressLocation.Notification, title: t('Taskspace: checking the default branch of each repo (dry run)') },
       (progress) => runCli(['sync-main', '--dry-run', '--sources', JSON.stringify(sources)], (line) => progress.report({ message: line })),
     );
   } catch (e: any) {
     void vscode.window.showErrorMessage(`Taskspace: ${e.message}`);
     return;
   }
-  output.appendLine(`\n=== Simulação (${new Date().toLocaleTimeString()}) ===\n${formatSyncReport(dry, true).text}`);
+  output.appendLine(`\n=== ${t('Dry run')} (${new Date().toLocaleTimeString()}) ===\n${formatSyncReport(dry, true).text}`);
 
   const ok = dry.filter((r) => r.status === 'ok');
   const changes = ok.filter((r) => (r.newCommits ?? 0) > 0 || r.from);
   const problems = dry.filter((r) => r.status === 'problem');
   const skipped = dry.filter((r) => r.status === 'skipped');
   if (!changes.length && !problems.length && !skipped.length) {
-    void vscode.window.showInformationMessage(`Taskspace: os ${dry.length} repos já estão na branch padrão e atualizados.`);
+    void vscode.window.showInformationMessage(t('Taskspace: all {0} repos are already on their default branch and up to date.', dry.length));
     return;
   }
   const detail = [
     ...changes.map(
       (r) =>
         `${r.id}: ${r.message}` +
-        (r.from ? ` · troca ${r.from} → ${r.branch}${r.carried ? ` levando ${r.carried} arquivo(s) sem commit` : ''}` : ''),
+        (r.from
+          ? ` · ${r.carried ? t('switches {0} → {1}, carrying {2} uncommitted file(s)', r.from, r.branch, r.carried) : t('switches {0} → {1}', r.from, r.branch)}`
+          : ''),
     ),
-    ok.length > changes.length ? `${ok.length - changes.length} já atualizado(s)` : '',
-    ...skipped.map((r) => `⏸ ${r.id}: ${r.message.replace(/^pulado: /, '')}`),
+    ok.length > changes.length ? t('{0} already up to date', ok.length - changes.length) : '',
+    ...skipped.map((r) => `⏸ ${r.id}: ${r.message}`),
     ...problems.map((r) => `✖ ${r.id}: ${r.message}`),
   ]
     .filter(Boolean)
     .join('\n');
-  const UPDATE = `Atualizar ${changes.length} repo(s)`;
-  const DETAILS = 'Ver detalhes';
+  const UPDATE = t('Update {0} repo(s)', changes.length);
+  const DETAILS = t('Show details');
   const pick = await vscode.window.showWarningMessage(
-    changes.length ? `Atualizar a branch padrão de ${changes.length} repo(s)?` : 'Nada a atualizar',
+    changes.length ? t('Update the default branch of {0} repo(s)?', changes.length) : t('Nothing to update'),
     { modal: true, detail },
     ...(changes.length ? [UPDATE, DETAILS] : [DETAILS]),
   );
@@ -462,13 +585,15 @@ async function syncMainCmd(): Promise<void> {
   const targets = sources.filter((s) => changes.some((r) => realpathSafe(r.path) === realpathSafe(s.path)));
   try {
     const res: RepoSyncResult[] = await vscode.window.withProgress(
-      { location: vscode.ProgressLocation.Notification, title: 'Taskspace: atualizando a branch padrão' },
+      { location: vscode.ProgressLocation.Notification, title: t('Taskspace: updating the default branch') },
       (progress) => runCli(['sync-main', '--sources', JSON.stringify(targets)], (line) => progress.report({ message: line })),
     );
     const rep = formatSyncReport(res, false);
-    output.appendLine(`\n=== Atualização (${new Date().toLocaleTimeString()}) ===\n${rep.text}`);
+    output.appendLine(`\n=== ${t('Update')} (${new Date().toLocaleTimeString()}) ===\n${rep.text}`);
     const done = res.filter((r) => r.status === 'ok');
-    const text = `Taskspace: ${done.length} repo(s) atualizado(s)${rep.problems ? `, ${rep.problems} com problema` : ''}.`;
+    const text = rep.problems
+      ? t('Taskspace: {0} repo(s) updated, {1} with problems.', done.length, rep.problems)
+      : t('Taskspace: {0} repo(s) updated.', done.length);
     const p = await (rep.problems ? vscode.window.showWarningMessage : vscode.window.showInformationMessage)(text, DETAILS);
     if (p) output.show(true);
   } catch (e: any) {
@@ -480,19 +605,21 @@ async function syncMainCmd(): Promise<void> {
 
 type LocalPick = vscode.QuickPickItem & { repoId?: string; source?: string; item?: LocalItem; other?: boolean };
 
-const PIN_BUTTON: vscode.QuickInputButton = {
-  iconPath: new vscode.ThemeIcon('pin'),
-  tooltip: 'Sempre levar (arquivo pessoal: vai para toda task nova e fica fora dos commits)',
-};
+function pinButton(): vscode.QuickInputButton {
+  return {
+    iconPath: new vscode.ThemeIcon('pin'),
+    tooltip: t('Always bring this file (personal: goes to every new task and stays out of commits)'),
+  };
+}
 
 function toPick(g: { repoId: string; source: string }, it: LocalItem): LocalPick {
   return {
     label: it.path + (it.isDir ? '/' : ''),
-    description: KIND_LABEL[it.kind] + (it.orig ? ` (era ${it.orig})` : ''),
+    description: kindLabel(it.kind) + (it.orig ? ` (${t('was {0}', it.orig)})` : ''),
     repoId: g.repoId,
     source: g.source,
     item: { ...it },
-    buttons: [PIN_BUTTON],
+    buttons: [pinButton()],
   };
 }
 
@@ -517,14 +644,15 @@ async function pickLocalChanges(
   qp.canSelectMany = true;
   qp.ignoreFocusOut = true;
   qp.matchOnDescription = true;
-  qp.placeholder = 'Marque o que levar (Enter sem marcar = nada; Esc cancela). 📌 = sempre levar como arquivo pessoal';
+  qp.placeholder = t('Check what to bring (Enter with nothing checked = nothing; Esc cancels). 📌 = always bring as a personal file');
   const entries: LocalPick[] = [];
   for (const g of groups) {
     const changes = g.items.filter((it) => it.kind !== 'ignored');
     const ignored = g.items.filter((it) => it.kind === 'ignored');
+    const prefix = groups.length > 1 || allowOther ? `${g.repoId} · ` : '';
     const sections: [string, LocalItem[]][] = [
-      [groups.length > 1 || allowOther ? `${g.repoId} · mudanças locais` : 'mudanças locais', changes],
-      [`${groups.length > 1 ? `${g.repoId} · ` : ''}ignorados pelo git (arquivos só da sua máquina)`, ignored],
+      [`${prefix}${t('local changes (go into the task as normal changes)')}`, changes],
+      [`${prefix}${t('ignored by git (files that only exist on your machine)')}`, ignored],
     ];
     for (const [sep, list] of sections) {
       if (!list.length) continue;
@@ -532,7 +660,14 @@ async function pickLocalChanges(
       for (const it of list) entries.push(toPick(g, it));
     }
     if (allowOther) {
-      entries.push({ label: '$(folder-opened) Escolher outro arquivo ou pasta da main…', repoId: g.repoId, source: g.source, other: true, alwaysShow: true });
+      entries.push({
+        label: `$(folder-opened) ${t('Pick another file or folder from main…')}`,
+        detail: t('Anything in the main checkout, even if it is not in the list above'),
+        repoId: g.repoId,
+        source: g.source,
+        other: true,
+        alwaysShow: true,
+      });
     }
   }
   qp.items = entries;
@@ -541,7 +676,7 @@ async function pickLocalChanges(
     if (!p.item) return;
     p.item.personal = true;
     p.label = `📌 ${p.item.path}`;
-    p.description = `${KIND_LABEL[p.item.kind]} · pessoal`;
+    p.description = `${kindLabel(p.item.kind)} · ${t('personal')}`;
     p.buttons = [];
     const selected = new Set(qp.selectedItems);
     qp.items = [...entries];
@@ -570,16 +705,16 @@ async function pickLocalChanges(
         canSelectFiles: true,
         canSelectFolders: true,
         canSelectMany: true,
-        openLabel: 'Levar para a task',
-        title: `Arquivos de ${c.repoId} (checkout principal)`,
+        openLabel: t('Bring into the task'),
+        title: t('Files from {0} (main checkout)', c.repoId),
       });
       for (const u of uris ?? []) {
         const rel = path.relative(c.source, u.fsPath);
-        if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
-          void vscode.window.showWarningMessage(`${u.fsPath} não está dentro de ${c.repoId}; ignorado.`);
+        if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+          void vscode.window.showWarningMessage(t('{0} is not inside {1}; skipped.', u.fsPath, c.repoId));
           continue;
         }
-        (out[c.repoId] ??= []).push({ path: rel, kind: 'file', isDir: fs.statSync(u.fsPath).isDirectory() });
+        (out[c.repoId] ??= []).push({ path: toPosix(rel), kind: 'file', isDir: fs.statSync(u.fsPath).isDirectory() });
       }
     }
   }
@@ -588,13 +723,13 @@ async function pickLocalChanges(
 
 function bringSummary(repoId: string, r: BringReport): { text: string; problems: boolean } {
   const parts = [
-    r.applied.length ? `${r.applied.length} alteração(ões) aplicada(s)` : '',
-    r.copied.length ? `${r.copied.length} copiado(s)` : '',
-    r.personal.length ? `${r.personal.length} pessoal(is)` : '',
-    r.conflicts.length ? `CONFLITO em ${r.conflicts.join(', ')} (resolva os marcadores <<<<<<<)` : '',
-    r.failed.length ? `falhou: ${r.failed.map((f) => `${f.path} (${f.error})`).join(', ')}` : '',
+    r.applied.length ? t('{0} change(s) applied', r.applied.length) : '',
+    r.copied.length ? t('{0} copied', r.copied.length) : '',
+    r.personal.length ? t('{0} personal', r.personal.length) : '',
+    r.conflicts.length ? t('CONFLICT in {0} (resolve the <<<<<<< markers)', r.conflicts.join(', ')) : '',
+    r.failed.length ? t('failed: {0}', r.failed.map((f) => `${f.path} (${f.error})`).join(', ')) : '',
   ].filter(Boolean);
-  return { text: `${repoId}: ${parts.join(' · ') || 'nada a fazer'}`, problems: !!(r.conflicts.length || r.failed.length) };
+  return { text: `${repoId}: ${parts.join(' · ') || t('nothing to do')}`, problems: !!(r.conflicts.length || r.failed.length) };
 }
 
 async function bringCmd(task: Task, repoId: string | undefined, refresh: () => void): Promise<void> {
@@ -603,7 +738,7 @@ async function bringCmd(task: Task, repoId: string | undefined, refresh: () => v
   if (!repo) {
     const pick = await vscode.window.showQuickPick(
       edits.map((r) => ({ label: r.id, description: r.branch })),
-      { title: `Trazer arquivos da main para "${task.id}"`, placeHolder: 'Para qual repo editável?' },
+      { title: t('Bring files from main into "{0}"', task.id), placeHolder: t('Into which editable repo?') },
     );
     repo = pick && edits.find((r) => r.id === pick.label);
   }
@@ -615,18 +750,22 @@ async function bringCmd(task: Task, repoId: string | undefined, refresh: () => v
     void vscode.window.showErrorMessage(`Taskspace: ${e.message}`);
     return;
   }
-  const chosen = await pickLocalChanges([{ repoId: repo.id, source: repo.source, items }], `Trazer da main → "${task.id}" · ${repo.id}`, true);
+  const chosen = await pickLocalChanges(
+    [{ repoId: repo.id, source: repo.source, items }],
+    t('Bring from main → "{0}" · {1}', task.id, repo.id),
+    true,
+  );
   const list = chosen?.[repo.id];
   if (!list?.length) return;
   try {
     const rep: BringReport = await vscode.window.withProgress(
-      { location: vscode.ProgressLocation.Notification, title: `Taskspace: trazendo para ${repo.id}` },
+      { location: vscode.ProgressLocation.Notification, title: t('Taskspace: bringing files into {0}', repo.id) },
       () => runCli(['bring', task.id, repo!.id, '--items', JSON.stringify(list)]),
     );
     refresh();
     const { text, problems } = bringSummary(repo.id, rep);
     const show = problems ? vscode.window.showWarningMessage : vscode.window.showInformationMessage;
-    const pick = await show(text, 'Ver alterações');
+    const pick = await show(text, t('Review changes'));
     if (pick) await showChanges(task, repo.id);
   } catch (e: any) {
     void vscode.window.showErrorMessage(`Taskspace: ${e.message}`);
@@ -636,25 +775,25 @@ async function bringCmd(task: Task, repoId: string | undefined, refresh: () => v
 async function promoteRepo(task: Task, refresh: () => void): Promise<void> {
   const ctxRepos = task.repos.filter((r) => r.role === 'context');
   if (!ctxRepos.length) {
-    void vscode.window.showInformationMessage('Todos os repos desta task já são editáveis.');
+    void vscode.window.showInformationMessage(t('Every repo in this task is already editable.'));
     return;
   }
   const pick = await vscode.window.showQuickPick(
     ctxRepos.map((r) => ({ label: r.id, description: r.source })),
-    { title: `Promover repo na task "${task.id}"`, placeHolder: 'Qual repo de contexto passa a ser editável (ganha um worktree)?' },
+    { title: t('Promote a repo in "{0}"', task.id), placeHolder: t('Which context repo becomes editable (gets its own worktree)?') },
   );
   if (!pick) return;
   try {
     await vscode.window.withProgress(
-      { location: vscode.ProgressLocation.Notification, title: `Taskspace: promovendo ${pick.label}` },
+      { location: vscode.ProgressLocation.Notification, title: t('Taskspace: promoting {0}', pick.label) },
       (progress) => runCli(['promote', task.id, pick.label], (line) => progress.report({ message: line })),
     );
     refresh();
     void vscode.window.showInformationMessage(
-      `${pick.label} agora é editável na task "${task.id}". Sessões já abertas podem pedir permissão para editar o novo worktree; sessões novas já começam com ele.`,
+      t('{0} is now editable in "{1}". Sessions that are already open may ask for permission to edit the new worktree; new sessions start with it.', pick.label, task.id),
     );
   } catch (e: any) {
-    void vscode.window.showErrorMessage(`Taskspace: não consegui promover ${pick.label}. ${e.message}`);
+    void vscode.window.showErrorMessage(t('Taskspace: could not promote {0}. {1}', pick.label, e.message));
   }
 }
 
@@ -669,18 +808,24 @@ async function removeTask(task: Task, refresh: () => void): Promise<void> {
   const dirty = info.checks.filter((c) => c.dirty.length);
   const commits = info.checks.filter((c) => c.ahead > 0);
   const detail = [
-    ...info.checks.map((c) => `${c.id}: ${c.ahead} commit(s) na branch, ${c.dirty.length} arquivo(s) não commitado(s)`),
-    info.window ? '\nA janela da task será fechada antes.' : '',
-    !info.window && info.activeSessions.length ? `\n${info.activeSessions.length} sessão(ões) do Claude ainda abertas fora do VS Code.` : '',
+    ...info.checks.map((c) => t('{0}: {1} commit(s) on the branch, {2} uncommitted file(s)', c.id, c.ahead, c.dirty.length)),
+    info.window ? `\n${t("The task's window will be closed first.")}` : '',
+    !info.window && info.activeSessions.length ? `\n${t('{0} Claude session(s) still open outside VS Code.', info.activeSessions.length)}` : '',
+    `\n${t('Keeping the branches is the safe choice: commits stay in the repo even after the worktree is gone.')}`,
   ]
     .filter(Boolean)
     .join('\n');
 
   const lost = commits.reduce((n, c) => n + c.ahead, 0);
-  const discard = dirty.length ? ' descartando as mudanças' : '';
-  const KEEP = `Remover${discard} (manter branches)`;
-  const DELETE = `Remover${discard} e apagar branches${lost ? ` (perde ${lost} commit(s))` : ''}`;
-  const pick = await vscode.window.showWarningMessage(`Remover a task "${task.name}"?`, { modal: true, detail }, KEEP, DELETE);
+  const KEEP = dirty.length ? t('Remove, discarding changes (keep branches)') : t('Remove (keep branches)');
+  const DELETE = dirty.length
+    ? lost
+      ? t('Remove, discarding changes, and delete branches (loses {0} commit(s))', lost)
+      : t('Remove, discarding changes, and delete branches')
+    : lost
+      ? t('Remove and delete branches (loses {0} commit(s))', lost)
+      : t('Remove and delete branches');
+  const pick = await vscode.window.showWarningMessage(t('Remove task "{0}"?', task.name), { modal: true, detail }, KEEP, DELETE);
   if (!pick) return;
 
   const args = ['remove', task.id];
@@ -689,20 +834,22 @@ async function removeTask(task: Task, refresh: () => void): Promise<void> {
     args.push('--delete-branches');
     if (lost) args.push('--force-branches');
   }
-  await runRemoval(task, args, info.window, 'removida', refresh);
+  await runRemoval(task, args, info.window, refresh);
 }
 
 /**
  * Executa `remove`/`finish`. Se a janela da task estiver aberta, fecha antes (processos dela recriam
  * arquivos enquanto o worktree é apagado). Se ESTA for a janela da task, entrega a um processo à parte.
  */
-async function runRemoval(task: Task, args: string[], win: WindowInfo | undefined, done: string, refresh: () => void): Promise<void> {
+async function runRemoval(task: Task, args: string[], win: WindowInfo | undefined, refresh: () => void): Promise<void> {
+  const finishing = args[0] === 'finish';
   if (win && win.pid === process.pid) {
     const out = fs.openSync(path.join(TASKSPACE_HOME, 'last-remove.log'), 'w');
     spawn(process.execPath, [cliPath, ...args, '--wait-pid', String(process.pid), '--notify'], {
       detached: true,
       stdio: ['ignore', out, out],
-      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+      env: cliEnv(),
+      ...HIDE,
     }).unref();
     await vscode.commands.executeCommand('workbench.action.closeWindow');
     return;
@@ -713,24 +860,25 @@ async function runRemoval(task: Task, args: string[], win: WindowInfo | undefine
   }
   try {
     await vscode.window.withProgress(
-      { location: vscode.ProgressLocation.Notification, title: `Taskspace: ${args[0] === 'finish' ? 'finalizando' : 'removendo'} "${task.id}"` },
+      {
+        location: vscode.ProgressLocation.Notification,
+        title: finishing ? t('Taskspace: finishing "{0}"', task.id) : t('Taskspace: removing "{0}"', task.id),
+      },
       (progress) => runCli(args, (line) => progress.report({ message: line })),
     );
     refresh();
-    void vscode.window.showInformationMessage(`Task "${task.id}" ${done}.`);
+    void vscode.window.showInformationMessage(finishing ? t('Task "{0}" finished.', task.id) : t('Task "{0}" removed.', task.id));
   } catch (e: any) {
     refresh();
-    void vscode.window.showErrorMessage(`Taskspace: não concluído. ${e.message}`);
+    void vscode.window.showErrorMessage(t('Taskspace: not completed. {0}', e.message));
   }
 }
 
 // ---------- revisão e entrega ----------
 
-const GH_LOGIN_HINT = 'O GitHub CLI não está autenticado. Rode no terminal: gh auth login';
-
 function friendlyGhError(e: any): string {
   const msg = String(e?.message ?? e);
-  return /gh auth login|not logged|authenticat/i.test(msg) ? GH_LOGIN_HINT : msg;
+  return /gh auth login|not logged|authenticat/i.test(msg) ? t('GitHub CLI is not signed in. Run in a terminal: gh auth login') : msg;
 }
 
 /** Versão do arquivo na base, salva num temporário para o editor de diff (sem mexer no git do VS Code). */
@@ -738,8 +886,11 @@ async function baseSnapshot(task: Task, d: RepoDiff, rel: string): Promise<vscod
   const out = path.join(os.tmpdir(), 'taskspace-diff', task.id, `${d.id}@${d.base.slice(0, 8)}`, rel);
   if (!fs.existsSync(out)) {
     const content = await new Promise<Buffer | undefined>((resolve) =>
-      execFile('git', ['-C', d.worktree, 'show', `${d.base}:${rel}`], { encoding: 'buffer', maxBuffer: 64 * 1024 * 1024 }, (err, stdout) =>
-        resolve(err ? undefined : stdout),
+      execFile(
+        'git',
+        ['-C', d.worktree, 'show', `${d.base}:${rel}`],
+        { encoding: 'buffer', maxBuffer: 64 * 1024 * 1024, ...HIDE },
+        (err, stdout) => resolve(err ? undefined : stdout),
       ),
     );
     if (!content) return undefined;
@@ -759,7 +910,7 @@ async function showChanges(task: Task, repoId?: string): Promise<void> {
   }
   const items = diffs.flatMap((d) => d.files.map((f) => ({ d, f }))).slice(0, 500);
   if (!items.length) {
-    void vscode.window.showInformationMessage(`Nenhuma alteração ${repoId ? `em ${repoId}` : 'na task'} ainda.`);
+    void vscode.window.showInformationMessage(repoId ? t('No changes in {0} yet.', repoId) : t('No changes in this task yet.'));
     return;
   }
   const resources: (vscode.Uri | undefined)[][] = new Array(items.length);
@@ -774,39 +925,41 @@ async function showChanges(task: Task, repoId?: string): Promise<void> {
     }
   };
   await Promise.all(Array.from({ length: Math.min(16, items.length) }, worker));
-  const title = repoId ? `${task.id} · ${repoId}` : `${task.id} · ${diffs.filter((d) => d.files.length).map((d) => d.id).join(', ')}`;
-  await vscode.commands.executeCommand('vscode.changes', `Alterações: ${title}`, resources);
+  const scope = repoId ?? diffs.filter((d) => d.files.length).map((d) => d.id).join(', ');
+  await vscode.commands.executeCommand('vscode.changes', t('Changes: {0} · {1}', task.id, scope), resources);
 }
 
 async function createPrs(task: Task, refresh: () => void, clearPrCache: () => void): Promise<void> {
   let st: RepoPrStatus[];
   try {
     st = await vscode.window.withProgress(
-      { location: vscode.ProgressLocation.Notification, title: 'Taskspace: consultando o GitHub' },
+      { location: vscode.ProgressLocation.Notification, title: t('Taskspace: checking GitHub') },
       () => runCli(['prs', task.id]),
     );
   } catch (e: any) {
     void vscode.window.showErrorMessage(`Taskspace: ${friendlyGhError(e)}`);
     return;
   }
-  const targets = st.filter((s) => s.ahead > 0 || s.pr?.state === 'OPEN');
+  const targets = st.filter((s) => s.pr?.state === 'OPEN' || (s.ahead > 0 && !s.pr));
   if (!targets.length) {
-    void vscode.window.showInformationMessage('Nenhum repo editável da task tem commits ainda.');
+    void vscode.window.showInformationMessage(t('No editable repo in this task has commits without a PR yet. Commit in the task first.'));
     return;
   }
   const existing = targets.filter((s) => s.pr?.state === 'OPEN');
   const title = await vscode.window.showInputBox({
-    title: 'Título dos PRs',
+    title: t('PR title'),
     value: task.name,
-    prompt: existing.length ? `${existing.length} PR(s) já existem e serão mantidos (só os novos usam este título)` : 'O mesmo título vai para o PR de cada repo',
+    prompt: existing.length
+      ? t('{0} PR(s) already exist and will be kept (only new PRs use this title)', existing.length)
+      : t('The same title goes to the PR of each repo'),
   });
   if (title === undefined) return;
   const kind = await vscode.window.showQuickPick(
     [
-      { label: 'Rascunho (draft)', draft: true },
-      { label: 'Pronto para revisão', draft: false },
+      { label: t('Draft'), detail: t('Nobody is asked to review yet'), draft: true },
+      { label: t('Ready for review'), detail: t('Reviewers can be notified right away'), draft: false },
     ],
-    { title: 'Tipo de PR' },
+    { title: t('PR type') },
   );
   if (!kind) return;
 
@@ -814,20 +967,21 @@ async function createPrs(task: Task, refresh: () => void, clearPrCache: () => vo
   const detail = [
     ...targets.map((s) =>
       s.pr?.state === 'OPEN'
-        ? `${s.id}: PR #${s.pr.number} já existe (envia os commits novos)`
-        : `${s.id}: ${s.ahead} commit(s) → novo PR para ${s.defaultBranch}`,
+        ? t('{0}: PR #{1} already exists (pushes the new commits)', s.id, s.pr.number)
+        : t('{0}: {1} commit(s) → new PR into {2}', s.id, s.ahead, s.defaultBranch),
     ),
-    dirty.length ? `\nMudanças não commitadas ficam FORA do PR: ${dirty.map((s) => `${s.id} (${s.dirty.length})`).join(', ')}` : '',
-    targets.length > 1 ? '\nOs PRs vão citar uns aos outros.' : '',
+    dirty.length ? `\n${t('Uncommitted changes are left OUT of the PR: {0}', dirty.map((s) => `${s.id} (${s.dirty.length})`).join(', '))}` : '',
+    targets.length > 1 ? `\n${t('The PRs will link to each other.')}` : '',
   ]
     .filter(Boolean)
     .join('\n');
-  const go = await vscode.window.showWarningMessage('Enviar as branches e abrir os PRs no GitHub?', { modal: true, detail }, 'Enviar e abrir PRs');
+  const GO = t('Push and open PRs');
+  const go = await vscode.window.showWarningMessage(t('Push the branches and open the PRs on GitHub?'), { modal: true, detail }, GO);
   if (!go) return;
 
   try {
     const res: RepoPrStatus[] = await vscode.window.withProgress(
-      { location: vscode.ProgressLocation.Notification, title: `Taskspace: PRs de "${task.id}"` },
+      { location: vscode.ProgressLocation.Notification, title: t('Taskspace: PRs for "{0}"', task.id) },
       (progress) =>
         runCli(
           ['pr', task.id, '--title', title || task.name, ...(kind.draft ? ['--draft'] : []), ...(dirty.length ? ['--allow-dirty'] : [])],
@@ -837,11 +991,10 @@ async function createPrs(task: Task, refresh: () => void, clearPrCache: () => vo
     clearPrCache();
     refresh();
     const prs = res.filter((s) => s.pr);
-    const pick = await vscode.window.showInformationMessage(
-      `PRs prontos: ${prs.map((s) => `${s.id} #${s.pr!.number}`).join(', ')}`,
-      'Abrir no navegador',
-    );
+    const OPEN = t('Open in browser');
+    const pick = await vscode.window.showInformationMessage(t('PRs ready: {0}', prs.map((s) => `${s.id} #${s.pr!.number}`).join(', ')), OPEN);
     if (pick) for (const s of prs) void vscode.env.openExternal(vscode.Uri.parse(s.pr!.url));
+    void tip('afterPr', t('When the PRs are merged, right-click the task → Finish: it cleans up the worktrees and the local branches.'));
   } catch (e: any) {
     clearPrCache();
     refresh();
@@ -854,7 +1007,7 @@ async function finishTaskCmd(task: Task, refresh: () => void): Promise<void> {
   let info: { window?: WindowInfo };
   try {
     [st, info] = await vscode.window.withProgress(
-      { location: vscode.ProgressLocation.Notification, title: 'Taskspace: conferindo os PRs' },
+      { location: vscode.ProgressLocation.Notification, title: t('Taskspace: checking the PRs') },
       () => Promise.all([runCli(['prs', task.id]), runCli(['inspect', task.id])]),
     );
   } catch (e: any) {
@@ -863,62 +1016,79 @@ async function finishTaskCmd(task: Task, refresh: () => void): Promise<void> {
   }
   const blockers = finishBlockers(st);
   if (blockers.length) {
+    const REMOVE = t('Remove anyway…');
     const pick = await vscode.window.showWarningMessage(
-      `A task "${task.name}" ainda não pode ser finalizada`,
-      { modal: true, detail: blockers.join('\n') + '\n\nFinalizar exige todos os PRs mergeados e nada pendente.' },
-      'Remover mesmo assim…',
+      t('Task "{0}" cannot be finished yet', task.name),
+      { modal: true, detail: blockers.join('\n') + `\n\n${t('Finishing requires every PR to be merged and nothing left pending.')}` },
+      REMOVE,
     );
     if (pick) await removeTask(task, refresh);
     return;
   }
   const merged = st.filter((s) => s.pr?.state === 'MERGED');
+  const FINISH = t('Finish');
   const go = await vscode.window.showWarningMessage(
-    `Finalizar a task "${task.name}"?`,
+    t('Finish task "{0}"?', task.name),
     {
       modal: true,
       detail:
-        (merged.length ? `PRs mergeados: ${merged.map((s) => `${s.id} #${s.pr!.number}`).join(', ')}\n\n` : '') +
-        'Os worktrees e as branches locais da task serão removidos.' +
-        (info.window ? '\nA janela da task será fechada antes.' : ''),
+        (merged.length ? `${t('Merged PRs: {0}', merged.map((s) => `${s.id} #${s.pr!.number}`).join(', '))}\n\n` : '') +
+        t("The task's worktrees and local branches will be removed.") +
+        (info.window ? `\n${t("The task's window will be closed first.")}` : ''),
     },
-    'Finalizar',
+    FINISH,
   );
   if (!go) return;
-  await runRemoval(task, ['finish', task.id], info.window, 'finalizada', refresh);
+  await runRemoval(task, ['finish', task.id], info.window, refresh);
 }
 
-async function ensureHooks(ctx: vscode.ExtensionContext): Promise<void> {
+// ---------- hooks ----------
+
+async function ensureHooks(ctx: vscode.ExtensionContext, refresh: () => void): Promise<void> {
   try {
     deployHook(hookSrc);
     const st = hooksStatus();
     if (st === 'stale') {
       installHooks(hookSrc);
-      output.appendLine('Hooks do Claude atualizados para esta versão.');
+      output.appendLine(t('Claude Code hooks updated for this version.'));
+      refresh();
     } else if (st === 'missing' && !ctx.globalState.get('hooksDeclined')) {
+      const INSTALL = t('Install');
+      const LATER = t('Not now');
+      const HOW = t('How it works');
       const pick = await vscode.window.showInformationMessage(
-        'Taskspace: instalar os hooks do Claude Code? Eles mostram o status das sessões e protegem os repos de contexto das tasks.',
-        'Instalar',
-        'Agora não',
+        t('Taskspace: install the Claude Code hooks? They show the status of each session and keep edits inside the task. They are added to ~/.claude/settings.json (with a backup).'),
+        INSTALL,
+        LATER,
+        HOW,
       );
-      if (pick === 'Instalar') installHooks(hookSrc);
-      else if (pick === 'Agora não') await ctx.globalState.update('hooksDeclined', true);
+      if (pick === INSTALL) await installHooksCmd(refresh);
+      else if (pick === LATER) await ctx.globalState.update('hooksDeclined', true);
+      else if (pick === HOW) await openWalkthrough();
     }
   } catch (e: any) {
     output.appendLine(`Hooks: ${e.message}`);
   }
 }
 
-function osNotify(title: string, message: string): void {
-  if (process.platform !== 'darwin') return;
-  const script = `display notification ${JSON.stringify(message)} with title ${JSON.stringify(title)} sound name "Glass"`;
-  execFile('osascript', ['-e', script], () => {});
+async function installHooksCmd(refresh: () => void): Promise<void> {
+  try {
+    installHooks(hookSrc);
+    refresh();
+    void vscode.window.showInformationMessage(t('Taskspace: Claude Code hooks installed. Sessions started from now on report their status here.'));
+  } catch (e: any) {
+    void vscode.window.showErrorMessage(`Taskspace: ${e.message}`);
+  }
 }
 
 // ---------- ativação ----------
 
 export function activate(ctx: vscode.ExtensionContext): void {
+  extCtx = ctx;
+  setLanguage(vscode.env.language);
   cliPath = path.join(ctx.extensionPath, 'dist', 'cli.js');
   hookSrc = path.join(ctx.extensionPath, 'dist', 'hook.js');
+  walkthroughId = `${ctx.extension.id}#taskspace.gettingStarted`;
   output = vscode.window.createOutputChannel('Taskspace');
   for (const d of [SESSIONS_DIR, TASKS_INDEX_DIR, WINDOWS_DIR, REQUESTS_DIR, NOTICES_DIR]) fs.mkdirSync(d, { recursive: true });
 
@@ -927,8 +1097,9 @@ export function activate(ctx: vscode.ExtensionContext): void {
   register();
 
   const provider = new TasksProvider();
-  const view = vscode.window.createTreeView('taskspace.tasks', { treeDataProvider: provider });
-  const status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 50);
+  const view = vscode.window.createTreeView('taskspace.tasks', { treeDataProvider: provider, showCollapseAll: true });
+  const status = vscode.window.createStatusBarItem('taskspace.status', vscode.StatusBarAlignment.Left, 50);
+  status.name = 'Taskspace';
   status.command = 'taskspace.tasks.focus';
 
   const handleRequests = () => {
@@ -938,13 +1109,20 @@ export function activate(ctx: vscode.ExtensionContext): void {
     }
   };
 
+  let timer: NodeJS.Timeout | undefined;
+  const schedule = () => {
+    clearTimeout(timer);
+    timer = setTimeout(refresh, 150);
+  };
+
   /** Avisos de processos sem janela: mostra na janela em foco (ou na "líder", se nenhuma estiver em foco). */
   const handleNotices = () => {
     const wins = listWindows();
     const leader = wins.length ? Math.min(...wins.map((w) => w.pid)) === process.pid : true;
     if (!vscode.window.state.focused && (wins.some((w) => w.focused) || !leader)) return;
     for (const n of claimNotices()) {
-      const show = n.level === 'error' ? vscode.window.showErrorMessage : n.level === 'warning' ? vscode.window.showWarningMessage : vscode.window.showInformationMessage;
+      const show =
+        n.level === 'error' ? vscode.window.showErrorMessage : n.level === 'warning' ? vscode.window.showWarningMessage : vscode.window.showInformationMessage;
       void show(n.message);
       schedule();
     }
@@ -953,12 +1131,12 @@ export function activate(ctx: vscode.ExtensionContext): void {
   const previous = new Map<string, SessionStateName>();
   let firstLoad = true;
 
-  const refresh = () => {
+  function refresh(): void {
     provider.reload();
     const live = provider.sessions;
     const needs = live.filter((s) => s.state === 'needs_input');
     const working = live.filter((s) => s.state === 'working');
-    view.badge = needs.length ? { value: needs.length, tooltip: `${needs.length} sessão(ões) precisam de você` } : undefined;
+    view.badge = needs.length ? { value: needs.length, tooltip: t('{0} session(s) need you', needs.length) } : undefined;
 
     const here = currentTask();
     const parts = [
@@ -968,7 +1146,16 @@ export function activate(ctx: vscode.ExtensionContext): void {
     ].filter(Boolean);
     if (parts.length) {
       status.text = parts.join('  ');
-      status.tooltip = `${here ? `Janela da task "${here.name}". ` : ''}Taskspace: ${needs.length} precisando de você, ${working.length} trabalhando`;
+      const md = new vscode.MarkdownString();
+      if (here) md.appendMarkdown(`${t('This window is task **{0}**.', here.name)}\n\n`);
+      if (needs.length) {
+        md.appendMarkdown(`${t('**Need you:**')}\n\n`);
+        for (const s of needs) md.appendMarkdown(`- ${s.taskId ? `[${s.taskId}] ` : ''}${sessionLabel(s)} — ${needsLabel(s.needs) ?? stateLabel(s.state)}\n`);
+        md.appendMarkdown('\n');
+      }
+      if (working.length) md.appendMarkdown(`${t('{0} session(s) working.', working.length)}\n\n`);
+      md.appendMarkdown(t('Click to open the Taskspace panel.'));
+      status.tooltip = md;
       status.show();
     } else {
       status.hide();
@@ -982,24 +1169,21 @@ export function activate(ctx: vscode.ExtensionContext): void {
       if (firstLoad || before === s.state || before === undefined) continue;
       if (s.state !== 'needs_input' && s.state !== 'done' && s.state !== 'error') continue;
       const where = s.taskId ? `[${s.taskId}] ` : '';
-      const text = `${STATE_ICON[s.state]} ${where}${sessionLabel(s)}: ${s.needs ?? STATE_LABEL[s.state]}`;
+      const what = needsLabel(s.needs) ?? stateLabel(s.state);
       if (vscode.window.state.focused) {
         // só a janela em foco avisa dentro do VS Code, para não repetir em todas
-        void vscode.window.showInformationMessage(text, 'Ir').then((p) => p && openSession(s, provider.tasks));
+        const GO = t('Go');
+        void vscode.window.showInformationMessage(`${STATE_ICON[s.state]} ${where}${sessionLabel(s)}: ${what}`, GO).then((p) => {
+          if (p) void openSession(s, provider.tasks);
+        });
       } else if (!anyFocused && leader && settings().osNotifications) {
-        // nenhuma janela em foco: uma única janela (a "líder") avisa pelo macOS
-        osNotify('Taskspace', `${where}${sessionLabel(s)}: ${s.needs ?? STATE_LABEL[s.state]}`);
+        // nenhuma janela em foco: uma única janela (a "líder") avisa pelo sistema
+        systemNotify('Taskspace', `${where}${sessionLabel(s)}: ${what}`);
       }
     }
-    // sessões novas entram no mapa sem notificar
     firstLoad = false;
-  };
+  }
 
-  let timer: NodeJS.Timeout | undefined;
-  const schedule = () => {
-    clearTimeout(timer);
-    timer = setTimeout(refresh, 150);
-  };
   const watchers = [
     fs.watch(SESSIONS_DIR, schedule),
     fs.watch(TASKS_INDEX_DIR, schedule),
@@ -1009,7 +1193,11 @@ export function activate(ctx: vscode.ExtensionContext): void {
   ];
   const tick = setInterval(refresh, 30_000);
 
-  const taskOf = (node?: Node): Task | undefined => (node?.kind === 'task' ? node.task : currentTask());
+  const taskOf = (node?: Node): Task | undefined => (node?.kind === 'task' ? node.task : node?.kind === 'repo' ? node.task : currentTask());
+  const needTask = (task: Task | undefined): task is Task => {
+    if (!task) void vscode.window.showInformationMessage(t('Pick a task in the Taskspace panel (or run this from a task window).'));
+    return !!task;
+  };
 
   ctx.subscriptions.push(
     output,
@@ -1025,57 +1213,61 @@ export function activate(ctx: vscode.ExtensionContext): void {
       }
     }),
     vscode.workspace.onDidChangeWorkspaceFolders(() => register()),
+    vscode.workspace.onDidChangeConfiguration((e) => e.affectsConfiguration('taskspace') && refresh()),
     vscode.commands.registerCommand('taskspace.refresh', refresh),
     vscode.commands.registerCommand('taskspace.newTask', newTask),
+    vscode.commands.registerCommand('taskspace.gettingStarted', openWalkthrough),
     vscode.commands.registerCommand('taskspace.openSession', (s: SessionState) => openSession(s, provider.tasks)),
     vscode.commands.registerCommand('taskspace.openTask', (node?: Node) => {
-      const t = taskOf(node);
-      if (t) return vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(t.workspaceFile), { forceNewWindow: true });
+      const task = taskOf(node);
+      if (needTask(task)) return vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(task.workspaceFile), { forceNewWindow: true });
     }),
     vscode.commands.registerCommand('taskspace.promoteRepo', (node?: Node) => {
-      const t = taskOf(node);
-      if (t) return promoteRepo(t, refresh);
+      const task = taskOf(node);
+      if (needTask(task)) return promoteRepo(task, refresh);
     }),
     vscode.commands.registerCommand('taskspace.removeTask', (node?: Node) => {
-      const t = taskOf(node);
-      if (t) return removeTask(t, refresh);
+      const task = taskOf(node);
+      if (needTask(task)) return removeTask(task, refresh);
     }),
     vscode.commands.registerCommand('taskspace.showChanges', (node?: Node) => {
       if (node?.kind === 'repo') return showChanges(node.task, node.repo.id);
-      const t = taskOf(node);
-      if (t) return showChanges(t);
+      const task = taskOf(node);
+      if (needTask(task)) return showChanges(task);
     }),
     vscode.commands.registerCommand('taskspace.syncMain', () => syncMainCmd()),
     vscode.commands.registerCommand('taskspace.bringFromMain', (node?: Node) => {
       if (node?.kind === 'repo') return bringCmd(node.task, node.repo.id, refresh);
-      const t = taskOf(node);
-      if (t) return bringCmd(t, undefined, refresh);
+      const task = taskOf(node);
+      if (needTask(task)) return bringCmd(task, undefined, refresh);
     }),
     vscode.commands.registerCommand('taskspace.createPrs', (node?: Node) => {
-      const t = taskOf(node);
-      if (t) return createPrs(t, refresh, () => provider.clearPrCache());
+      const task = taskOf(node);
+      if (needTask(task)) return createPrs(task, refresh, () => provider.clearPrCache());
     }),
     vscode.commands.registerCommand('taskspace.finishTask', (node?: Node) => {
-      const t = taskOf(node);
-      if (t) return finishTaskCmd(t, refresh);
+      const task = taskOf(node);
+      if (needTask(task)) return finishTaskCmd(task, refresh);
     }),
     vscode.commands.registerCommand('taskspace.openPr', (node?: Node) => {
       if (node?.kind !== 'repo') return;
       const pr = provider.prInfo(node.repo);
       if (pr) return vscode.env.openExternal(vscode.Uri.parse(pr.url));
     }),
-    vscode.commands.registerCommand('taskspace.installHooks', () => {
-      installHooks(hookSrc);
-      void vscode.window.showInformationMessage('Taskspace: hooks do Claude instalados.');
-    }),
+    vscode.commands.registerCommand('taskspace.installHooks', () => installHooksCmd(refresh)),
     vscode.commands.registerCommand('taskspace.uninstallHooks', async () => {
-      uninstallHooks();
-      await ctx.globalState.update('hooksDeclined', true);
-      void vscode.window.showInformationMessage('Taskspace: hooks do Claude removidos.');
+      try {
+        uninstallHooks();
+        await ctx.globalState.update('hooksDeclined', true);
+        refresh();
+        void vscode.window.showInformationMessage(t('Taskspace: Claude Code hooks removed.'));
+      } catch (e: any) {
+        void vscode.window.showErrorMessage(`Taskspace: ${e.message}`);
+      }
     }),
   );
 
-  void ensureHooks(ctx);
+  void ensureHooks(ctx, refresh);
   refresh();
   handleRequests();
   handleNotices();

@@ -1,6 +1,7 @@
 /** Revisão e entrega de uma task: diff por repo, PRs ligados entre si e finalização. */
 import { git, gitOk, isRepoRoot, statusEntries } from './git';
 import { GhError, PrInfo, createPr, ghAuthOk, prBody, prForBranch, prRef, setPrBody } from './github';
+import { t } from './i18n';
 import { Task, TaskRepo, personalChanges, removeTask } from './task';
 
 export function defaultBranch(dir: string): string {
@@ -132,31 +133,35 @@ export interface PrOptions {
 /** Envia as branches e abre (ou reaproveita) um PR por repo editável com commits; liga os PRs entre si. */
 export function openPrs(task: Task, opts: PrOptions = {}): RepoPrStatus[] {
   const log = opts.log ?? (() => {});
-  if (!ghAuthOk()) throw new GhError('O gh não está autenticado. Rode no terminal: gh auth login');
+  if (!ghAuthOk()) throw new GhError(t('GitHub CLI is not signed in. Run in a terminal: gh auth login'));
   const st = prStatus(task);
   const dirty = st.filter((s) => s.dirty.length);
   if (dirty.length && !opts.allowDirty) {
     throw new Error(
-      'Há mudanças não commitadas, que ficariam fora do PR:\n' + dirty.map((s) => `  ${s.id}: ${s.dirty.length} arquivo(s)`).join('\n'),
+      t('There are uncommitted changes, which would be left out of the PR:') + '\n' + dirty.map((s) => t('  {0}: {1} file(s)', s.id, s.dirty.length)).join('\n'),
     );
   }
   // PR já mergeado (squash/rebase deixa "ahead" > 0) ou fechado: não abre outro por cima.
   for (const s of st) {
     if (s.ahead > 0 && s.pr && s.pr.state !== 'OPEN') {
-      log(`${s.id}: PR #${s.pr.number} já ${s.pr.state === 'MERGED' ? 'mergeado' : 'fechado'}; não abro outro (reabra no GitHub se precisar)`);
+      log(
+        s.pr.state === 'MERGED'
+          ? t('{0}: PR #{1} is already merged; not opening another one', s.id, s.pr.number)
+          : t('{0}: PR #{1} was closed; not opening another one (reopen it on GitHub if needed)', s.id, s.pr.number),
+      );
     }
   }
   const targets = st.filter((s) => s.pr?.state === 'OPEN' || (s.ahead > 0 && !s.pr));
-  if (!targets.length) throw new Error('Nenhum repo editável da task tem commits sem PR (ou PR aberto) para enviar.');
+  if (!targets.length) throw new Error(t('No editable repo in this task has commits without a PR (or an open PR) to push.'));
 
   for (const s of targets) {
-    log(`${s.id}: enviando ${s.branch}`);
+    log(t('{0}: pushing {1}', s.id, s.branch));
     git(s.worktree, ['push', '-u', 'origin', s.branch]);
     if (s.pr?.state === 'OPEN') {
-      log(`${s.id}: PR #${s.pr.number} já existe`);
+      log(t('{0}: PR #{1} already exists', s.id, s.pr.number));
       continue;
     }
-    log(`${s.id}: abrindo PR`);
+    log(t('{0}: opening PR', s.id));
     const commits = git(s.worktree, ['log', '--reverse', '--format=- %s', `${s.base}..HEAD`]).trim();
     createPr(s.worktree, {
       base: s.defaultBranch,
@@ -175,7 +180,7 @@ export function openPrs(task: Task, opts: PrOptions = {}): RepoPrStatus[] {
     const next = upsertBlock(cur, renderBlock(task, others));
     if (next !== cur) setPrBody(s.worktree, s.pr!.number, next);
   }
-  if (open.length > 1) log(`PRs ligados entre si: ${open.map((s) => prRef(s.pr!.url)).join(', ')}`);
+  if (open.length > 1) log(t('PRs linked to each other: {0}', open.map((s) => prRef(s.pr!.url)).join(', ')));
   return st;
 }
 
@@ -183,12 +188,12 @@ export function openPrs(task: Task, opts: PrOptions = {}): RepoPrStatus[] {
 export function finishBlockers(st: RepoPrStatus[]): string[] {
   const out: string[] = [];
   for (const s of st) {
-    if (s.dirty.length) out.push(`${s.id}: ${s.dirty.length} arquivo(s) não commitado(s)`);
+    if (s.dirty.length) out.push(t('{0}: {1} uncommitted file(s)', s.id, s.dirty.length));
     if (s.ahead === 0) continue;
-    if (!s.pr) out.push(`${s.id}: ${s.ahead} commit(s) sem PR`);
-    else if (s.pr.state === 'OPEN') out.push(`${s.id}: PR #${s.pr.number} ainda aberto`);
-    else if (s.pr.state === 'CLOSED') out.push(`${s.id}: PR #${s.pr.number} fechado sem merge`);
-    else if (s.pr.headRefOid !== s.head) out.push(`${s.id}: há commits depois do merge do PR #${s.pr.number}`);
+    if (!s.pr) out.push(t('{0}: {1} commit(s) without a PR', s.id, s.ahead));
+    else if (s.pr.state === 'OPEN') out.push(t('{0}: PR #{1} is still open', s.id, s.pr.number));
+    else if (s.pr.state === 'CLOSED') out.push(t('{0}: PR #{1} was closed without merging', s.id, s.pr.number));
+    else if (s.pr.headRefOid !== s.head) out.push(t('{0}: there are commits after PR #{1} was merged', s.id, s.pr.number));
   }
   return out;
 }
@@ -196,7 +201,7 @@ export function finishBlockers(st: RepoPrStatus[]): string[] {
 /** Finaliza uma task entregue: todos os PRs mergeados → remove worktrees e apaga as branches locais. */
 export function finishTask(task: Task, opts: { log?: (m: string) => void } = {}): void {
   const blockers = finishBlockers(prStatus(task));
-  if (blockers.length) throw new Error('Ainda não dá para finalizar:\n  ' + blockers.join('\n  '));
+  if (blockers.length) throw new Error(t('Cannot finish yet:') + '\n  ' + blockers.join('\n  '));
   // Branches de PR com squash/rebase não aparecem como "contidas" na main: pode apagar, o PR está mergeado.
   removeTask(task, { deleteBranches: true, forceBranches: true, log: opts.log });
 }

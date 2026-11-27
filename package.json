@@ -1,17 +1,53 @@
 {
   "name": "taskspace",
   "displayName": "Taskspace",
-  "description": "Tasks paralelas com agentes: cada task é uma cópia isolada do workspace (worktrees) com status ao vivo de cada sessão.",
-  "version": "0.1.0",
+  "description": "%description%",
+  "version": "0.2.0",
   "publisher": "local",
-  "private": true,
   "license": "MIT",
+  "icon": "resources/icon.png",
+  "galleryBanner": {
+    "color": "#1f2430",
+    "theme": "dark"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Dags0n/taskspace.git"
+  },
+  "homepage": "https://github.com/Dags0n/taskspace#readme",
+  "bugs": {
+    "url": "https://github.com/Dags0n/taskspace/issues"
+  },
+  "keywords": [
+    "claude",
+    "claude code",
+    "ai",
+    "agents",
+    "git worktree",
+    "worktree",
+    "multi-root",
+    "parallel",
+    "tasks",
+    "monorepo"
+  ],
   "engines": {
     "vscode": "^1.95.0"
   },
   "categories": [
+    "AI",
+    "SCM Providers",
     "Other"
   ],
+  "extensionKind": [
+    "workspace"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "%capabilities.untrusted%"
+    },
+    "virtualWorkspaces": false
+  },
   "main": "./dist/extension.js",
   "bin": {
     "taskspace": "./dist/cli.js"
@@ -24,7 +60,7 @@
       "activitybar": [
         {
           "id": "taskspace",
-          "title": "Taskspace",
+          "title": "%view.container%",
           "icon": "resources/taskspace.svg"
         }
       ]
@@ -33,73 +69,96 @@
       "taskspace": [
         {
           "id": "taskspace.tasks",
-          "name": "Tasks"
+          "name": "%view.tasks%",
+          "contextualTitle": "Taskspace"
         }
       ]
     },
     "commands": [
       {
         "command": "taskspace.newTask",
-        "title": "Taskspace: Nova task",
+        "title": "%cmd.newTask%",
+        "category": "Taskspace",
         "icon": "$(add)"
       },
       {
         "command": "taskspace.refresh",
-        "title": "Taskspace: Atualizar",
+        "title": "%cmd.refresh%",
+        "category": "Taskspace",
         "icon": "$(refresh)"
       },
       {
         "command": "taskspace.openTask",
-        "title": "Taskspace: Abrir janela da task",
+        "title": "%cmd.openTask%",
+        "category": "Taskspace",
         "icon": "$(empty-window)"
       },
       {
         "command": "taskspace.promoteRepo",
-        "title": "Taskspace: Promover repo de contexto"
+        "title": "%cmd.promoteRepo%",
+        "category": "Taskspace"
       },
       {
         "command": "taskspace.removeTask",
-        "title": "Taskspace: Remover task"
+        "title": "%cmd.removeTask%",
+        "category": "Taskspace"
       },
       {
         "command": "taskspace.openSession",
-        "title": "Taskspace: Ir para a sessão"
+        "title": "%cmd.openSession%",
+        "category": "Taskspace"
       },
       {
         "command": "taskspace.installHooks",
-        "title": "Taskspace: Instalar hooks do Claude Code"
+        "title": "%cmd.installHooks%",
+        "category": "Taskspace"
       },
       {
         "command": "taskspace.uninstallHooks",
-        "title": "Taskspace: Remover hooks do Claude Code"
+        "title": "%cmd.uninstallHooks%",
+        "category": "Taskspace"
       },
       {
         "command": "taskspace.showChanges",
-        "title": "Taskspace: Ver alterações",
+        "title": "%cmd.showChanges%",
+        "category": "Taskspace",
         "icon": "$(diff-multiple)"
       },
       {
         "command": "taskspace.createPrs",
-        "title": "Taskspace: Criar PRs"
+        "title": "%cmd.createPrs%",
+        "category": "Taskspace",
+        "icon": "$(git-pull-request-create)"
       },
       {
         "command": "taskspace.finishTask",
-        "title": "Taskspace: Finalizar task (PRs mergeados)"
+        "title": "%cmd.finishTask%",
+        "category": "Taskspace",
+        "icon": "$(check-all)"
       },
       {
         "command": "taskspace.openPr",
-        "title": "Taskspace: Abrir PR no navegador",
+        "title": "%cmd.openPr%",
+        "category": "Taskspace",
         "icon": "$(github)"
       },
       {
         "command": "taskspace.bringFromMain",
-        "title": "Taskspace: Trazer arquivos da main…",
+        "title": "%cmd.bringFromMain%",
+        "category": "Taskspace",
         "icon": "$(desktop-download)"
       },
       {
         "command": "taskspace.syncMain",
-        "title": "Taskspace: Atualizar a branch padrão dos repos",
+        "title": "%cmd.syncMain%",
+        "category": "Taskspace",
         "icon": "$(repo-sync)"
+      },
+      {
+        "command": "taskspace.gettingStarted",
+        "title": "%cmd.gettingStarted%",
+        "category": "Taskspace",
+        "icon": "$(question)"
       }
     ],
     "menus": {
@@ -118,13 +177,28 @@
           "command": "taskspace.refresh",
           "when": "view == taskspace.tasks",
           "group": "navigation@3"
+        },
+        {
+          "command": "taskspace.gettingStarted",
+          "when": "view == taskspace.tasks",
+          "group": "z_help@1"
+        },
+        {
+          "command": "taskspace.installHooks",
+          "when": "view == taskspace.tasks",
+          "group": "z_help@2"
+        },
+        {
+          "command": "taskspace.uninstallHooks",
+          "when": "view == taskspace.tasks",
+          "group": "z_help@3"
         }
       ],
       "view/item/context": [
         {
           "command": "taskspace.openTask",
           "when": "view == taskspace.tasks && viewItem == task",
-          "group": "inline"
+          "group": "inline@1"
         },
         {
           "command": "taskspace.openTask",
@@ -137,9 +211,9 @@
           "group": "1_task@2"
         },
         {
-          "command": "taskspace.removeTask",
+          "command": "taskspace.bringFromMain",
           "when": "view == taskspace.tasks && viewItem == task",
-          "group": "9_danger@1"
+          "group": "1_task@3"
         },
         {
           "command": "taskspace.showChanges",
@@ -157,24 +231,24 @@
           "group": "2_review@3"
         },
         {
-          "command": "taskspace.showChanges",
+          "command": "taskspace.removeTask",
+          "when": "view == taskspace.tasks && viewItem == task",
+          "group": "9_danger@1"
+        },
+        {
+          "command": "taskspace.bringFromMain",
           "when": "view == taskspace.tasks && viewItem =~ /^repo/",
           "group": "inline@1"
         },
         {
-          "command": "taskspace.openPr",
-          "when": "view == taskspace.tasks && viewItem == repo.pr",
+          "command": "taskspace.showChanges",
+          "when": "view == taskspace.tasks && viewItem =~ /^repo/",
           "group": "inline@2"
         },
         {
-          "command": "taskspace.bringFromMain",
-          "when": "view == taskspace.tasks && viewItem == task",
-          "group": "1_task@3"
-        },
-        {
-          "command": "taskspace.bringFromMain",
-          "when": "view == taskspace.tasks && viewItem =~ /^repo/",
-          "group": "inline@0"
+          "command": "taskspace.openPr",
+          "when": "view == taskspace.tasks && viewItem == repo.pr",
+          "group": "inline@3"
         }
       ],
       "commandPalette": [
@@ -188,10 +262,88 @@
         }
       ]
     },
-    "viewsWelcome": [
+    "walkthroughs": [
       {
-        "view": "taskspace.tasks",
-        "contents": "Nenhuma task ainda.\n[Nova task](command:taskspace.newTask)\nCada task é uma cópia isolada do workspace: worktrees para os repos que você vai alterar e os outros como contexto."
+        "id": "taskspace.gettingStarted",
+        "title": "%walkthrough.title%",
+        "description": "%walkthrough.description%",
+        "steps": [
+          {
+            "id": "hooks",
+            "title": "%walkthrough.hooks.title%",
+            "description": "%walkthrough.hooks.description%",
+            "media": {
+              "svg": "resources/walkthrough/status.svg",
+              "altText": "%walkthrough.hooks.alt%"
+            },
+            "completionEvents": [
+              "onCommand:taskspace.installHooks"
+            ]
+          },
+          {
+            "id": "create",
+            "title": "%walkthrough.create.title%",
+            "description": "%walkthrough.create.description%",
+            "media": {
+              "svg": "resources/walkthrough/task.svg",
+              "altText": "%walkthrough.create.alt%"
+            },
+            "completionEvents": [
+              "onCommand:taskspace.newTask"
+            ]
+          },
+          {
+            "id": "work",
+            "title": "%walkthrough.work.title%",
+            "description": "%walkthrough.work.description%",
+            "media": {
+              "svg": "resources/walkthrough/status.svg",
+              "altText": "%walkthrough.hooks.alt%"
+            },
+            "completionEvents": [
+              "onCommand:taskspace.bringFromMain",
+              "onCommand:taskspace.openSession"
+            ]
+          },
+          {
+            "id": "review",
+            "title": "%walkthrough.review.title%",
+            "description": "%walkthrough.review.description%",
+            "media": {
+              "svg": "resources/walkthrough/prs.svg",
+              "altText": "%walkthrough.review.alt%"
+            },
+            "completionEvents": [
+              "onCommand:taskspace.showChanges",
+              "onCommand:taskspace.createPrs"
+            ]
+          },
+          {
+            "id": "finish",
+            "title": "%walkthrough.finish.title%",
+            "description": "%walkthrough.finish.description%",
+            "media": {
+              "svg": "resources/walkthrough/prs.svg",
+              "altText": "%walkthrough.review.alt%"
+            },
+            "completionEvents": [
+              "onCommand:taskspace.finishTask",
+              "onCommand:taskspace.removeTask"
+            ]
+          },
+          {
+            "id": "sync",
+            "title": "%walkthrough.sync.title%",
+            "description": "%walkthrough.sync.description%",
+            "media": {
+              "svg": "resources/walkthrough/task.svg",
+              "altText": "%walkthrough.create.alt%"
+            },
+            "completionEvents": [
+              "onCommand:taskspace.syncMain"
+            ]
+          }
+        ]
       }
     ],
     "configuration": {
@@ -200,7 +352,8 @@
         "taskspace.cloneDependencies": {
           "type": "boolean",
           "default": true,
-          "description": "Clonar as pastas de dependências do checkout principal (APFS copy-on-write) ao criar worktrees."
+          "markdownDescription": "%config.cloneDependencies%",
+          "order": 1
         },
         "taskspace.dependencyDirs": {
           "type": "array",
@@ -211,7 +364,8 @@
             "vendor",
             "node_modules"
           ],
-          "description": "Nomes das pastas de dependências clonadas para os worktrees."
+          "markdownDescription": "%config.dependencyDirs%",
+          "order": 2
         },
         "taskspace.personalFiles": {
           "type": "array",
@@ -228,17 +382,20 @@
             ".env",
             ".env.*"
           ],
-          "description": "Arquivos pessoais levados para cada worktree mesmo sem commit (padrões estilo gitignore). Não entram nos commits da task."
+          "markdownDescription": "%config.personalFiles%",
+          "order": 3
         },
         "taskspace.tasksRoot": {
           "type": "string",
           "default": "",
-          "description": "Pasta onde as tasks são criadas (aceita ~). Vazio = ao lado da pasta comum dos repos (ex.: ~/code/produto → ~/code/produto.tasks)."
+          "markdownDescription": "%config.tasksRoot%",
+          "order": 4
         },
         "taskspace.osNotifications": {
           "type": "boolean",
           "default": true,
-          "description": "Avisar pelo macOS quando uma sessão precisar de você e nenhuma janela do VS Code estiver em foco."
+          "markdownDescription": "%config.osNotifications%",
+          "order": 5
         },
         "taskspace.ignoredNoise": {
           "type": "array",
@@ -264,7 +421,8 @@
             "storage/framework",
             "storage/logs"
           ],
-          "description": "Arquivos ignorados pelo git que não aparecem em \"Trazer arquivos da main\" (caches, builds, logs). Padrões estilo gitignore."
+          "markdownDescription": "%config.ignoredNoise%",
+          "order": 6
         }
       }
     }
@@ -273,7 +431,9 @@
     "build": "node build.mjs",
     "watch": "node build.mjs --watch",
     "typecheck": "tsc --noEmit",
-    "check": "npm run typecheck && npm run build"
+    "check": "npm run typecheck && npm run build",
+    "test": "node --test --test-reporter=spec test/taskspace.test.mjs test/i18n.test.mjs",
+    "package": "vsce package --allow-missing-repository --skip-license -o taskspace.vsix"
   },
   "devDependencies": {
     "@types/node": "20.17.6",

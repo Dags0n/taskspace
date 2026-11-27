@@ -46,7 +46,7 @@ function guard(input: any, task: Task | undefined): string | undefined {
   if (!task) return undefined;
   if (input.tool_name === 'EnterWorktree') {
     return deny(
-      `Esta sessão já roda na task "${task.id}" do Taskspace, que é isolada (worktrees prontos). Não crie outro worktree: trabalhe nos repos editáveis listados no CLAUDE.md da task.`,
+      `This session already runs inside Taskspace task "${task.id}", which is isolated (worktrees are ready). Do not create another worktree: work in the editable repos listed in the task's CLAUDE.md.`,
     );
   }
   const fp: unknown = input.tool_input?.file_path ?? input.tool_input?.notebook_path;
@@ -57,12 +57,12 @@ function guard(input: any, task: Task | undefined): string | undefined {
     if (!isInside(abs, src)) continue;
     if (r.role === 'context') {
       return deny(
-        `"${r.id}" é um repo de CONTEXTO na task "${task.id}" (é o checkout principal do usuário, somente leitura). Não edite. Se a task precisa alterar esse repo, peça ao usuário para promovê-lo: taskspace promote ${task.id} ${r.id}`,
+        `"${r.id}" is a CONTEXT repo in task "${task.id}" (the user's main checkout, read-only). Do not edit it. If the task needs to change this repo, ask the user to promote it (Taskspace sidebar, or: taskspace promote ${task.id} ${r.id}).`,
       );
     }
     const equivalent = path.join(r.worktree ?? task.dir, path.relative(src, abs));
     return deny(
-      `Esse caminho é o checkout PRINCIPAL de "${r.id}", fora da task. Nesta task, edite o worktree: ${equivalent}`,
+      `This path is in the MAIN checkout of "${r.id}", outside the task. In this task, edit the worktree instead: ${equivalent}`,
     );
   }
   return undefined;
@@ -139,7 +139,7 @@ async function main(): Promise<void> {
 
   let decision: string | undefined;
   let state: string | undefined;
-  if (event === 'PreToolUse' && !WAITING_TOOLS[input.tool_name]) decision = guard(input, task);
+  if (event === 'PreToolUse' && !WAITING_TOOLS.has(input.tool_name)) decision = guard(input, task);
   else state = updateSession(input, now, task)?.state;
 
   debugLog({

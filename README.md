@@ -1,52 +1,94 @@
 # Taskspace
 
-Tasks paralelas com agentes: cada task é uma **cópia isolada do workspace** (um worktree por repo editável, os outros repos como contexto somente leitura), com o **status de cada sessão do Claude** ao vivo.
+**Run several AI coding tasks in parallel without them stepping on each other.**
 
-Funciona com o [Claude Code](https://docs.claude.com/en/docs/claude-code) (extensão do VS Code ou CLI) em macOS. Recursos: criar/promover/remover tasks, status ao vivo das sessões, trazer arquivos do working tree da main, diff, PRs ligados entre si, finalização e atualização da branch padrão de todos os repos.
+Each task is an isolated copy of your workspace: the repos it changes get their own git worktree and `task/<name>` branch, the other repos stay as read-only context, and every Claude Code session reports its status live in the sidebar.
 
-## Como funciona
+[Português](README.pt-BR.md)
 
-- `taskspace create` gera `~/<pasta-dos-repos>.tasks/<task>/` com:
-  - um worktree por repo editável (branch `task/<task>`), com seus arquivos pessoais (`CLAUDE.md`, `.gitignore`, `.claude/`, `.env*`) e as dependências (`vendor/`, `node_modules/`) clonadas via APFS (`cp -c`, não ocupa espaço extra);
-  - `CLAUDE.md` da task (o Claude carrega por ser pasta-pai do worktree) explicando o que é editável e o que é contexto;
-  - `<task>.code-workspace` com as mesmas pastas do seu workspace: editáveis apontando para os worktrees (✏️) e o resto para os checkouts principais (👁).
-- Hooks do Claude Code (`~/.claude/settings.json`) gravam o estado de cada sessão em `~/.taskspace/sessions/` e bloqueiam edições em repos de contexto ou no checkout principal de um repo editável.
+> Taskspace is an independent open-source project. It works with [Claude Code](https://docs.claude.com/en/docs/claude-code) but is not affiliated with or endorsed by Anthropic.
 
-## Comandos
+## Why
+
+Working with an agent on one task at a time is slow; working on several at once in the same checkout is chaos. Git worktrees solve the isolation, but juggling them by hand across many repos, copying `.env` files, reinstalling dependencies and remembering which window is which gets old fast. Taskspace does that bookkeeping for you.
+
+## Features
+
+- **Tasks across many repos.** Create a task from the folders open in VS Code (one folder or a multi-root workspace). Pick the repos it will change: ✏️ editable repos get a worktree, 👁 context repos stay as they are so the agent still sees the whole system. Each task opens in its own window.
+- **Your local setup comes along.** Personal files (`.env`, `.claude/`, a local `CLAUDE.md`...) are copied into each worktree and kept out of the task's commits. Dependency folders (`node_modules`, `vendor`) are copied too, using copy-on-write cloning when the disk supports it (APFS, Btrfs, XFS).
+- **Live session status.** See which Claude session is 🔵 working, 🟡 needs you (permission, question, plan approval), ✅ done or 🔴 failed. The status bar counts who needs you, and you get a notification when a session stops, even if VS Code is in the background.
+- **Edit guard.** Claude is blocked from editing context repos or the main checkout of an editable repo, and told which worktree path to use instead.
+- **Bring files from main.** Need uncommitted work from your main checkout? Pick the files; Taskspace applies just your local diff (with a 3-way merge if main moved on) or copies untracked and ignored files.
+- **Review and ship.** Review a task's changes in VS Code's changes editor, open one PR per repo with the PRs linked to each other, and **Finish** the task after the merge to clean up worktrees and branches. Nothing with pending work is ever deleted without an explicit choice.
+- **Keep main up to date.** Check out the default branch and fast-forward all repos at once, with a dry run first. Repos where Claude is working, or where uncommitted work would conflict, are skipped.
+
+## Requirements
+
+- VS Code 1.95 or newer, Git 2.25 or newer.
+- [Claude Code](https://docs.claude.com/en/docs/claude-code) (the VS Code extension or the CLI) for session status and the edit guard.
+- Node.js on Windows (session status hooks run with it). On macOS and Linux it is used when available.
+- [GitHub CLI](https://cli.github.com) (`gh auth login`) only for creating PRs and finishing tasks.
+
+Works on macOS, Linux and Windows, and in remote windows (SSH, WSL, containers), where it runs next to your repositories.
+
+## Getting started
+
+1. Open your repositories in VS Code.
+2. Open the **Taskspace** view in the activity bar and accept installing the Claude Code hooks (or run **Taskspace: Install Claude Code Hooks**).
+3. Click **+** to create a task: name it, check the repos it will change, choose any local changes to bring along.
+4. The task opens in a new window. Start Claude there and switch to something else; Taskspace tells you when it needs you.
+5. When it's ready: right-click the task → **Review Changes** → **Create PRs**. After the merge → **Finish**.
+
+The **Getting Started** walkthrough (`?` in the Taskspace view) shows the same steps inside VS Code.
+
+## What Taskspace changes on your machine
+
+- `~/.taskspace/`: session status, the task index and the installed hook.
+- `~/.claude/settings.json`: Taskspace's hooks (marked with `--taskspace-hook`), added only with your consent. A backup is kept once a day as `settings.json.taskspace-backup-YYYY-MM-DD`. **Taskspace: Remove Claude Code Hooks** removes them.
+- `<repos>.tasks/<task>/`: each task's folder, next to your repos by default (`taskspace.tasksRoot` changes it).
+- `.git/info/exclude` of your repos: a block named after the task hides its personal files from git while the task exists, and is removed with it.
+
+Taskspace has no server and sends nothing anywhere; only `git` and `gh`, which you already use, talk to your remotes.
+
+## Settings
+
+| Setting | Default | Description |
+| --- | --- | --- |
+| `taskspace.personalFiles` | `CLAUDE.md`, `.env`, `.claude`... | Files that follow you into every task, kept out of commits. The 📌 button in *Bring Files from Main* adds to it. |
+| `taskspace.cloneDependencies` | `true` | Copy dependency folders into new worktrees. |
+| `taskspace.dependencyDirs` | `vendor`, `node_modules` | Folder names treated as dependencies. |
+| `taskspace.tasksRoot` | *(next to the repos)* | Where tasks are created (`~` allowed). |
+| `taskspace.osNotifications` | `true` | System notification when a session needs you and VS Code is not focused. |
+| `taskspace.ignoredNoise` | caches, builds, logs | Ignored files hidden from *Bring Files from Main*. |
+
+## Command line
+
+Everything is also available from a terminal:
 
 ```sh
-alias taskspace="node <pasta-deste-repo>/dist/cli.js"
+alias taskspace="node <this-repo>/dist/cli.js"
 
-taskspace create "<nome>" --from <arquivo.code-workspace> --edit repoA,repoB
-taskspace promote <task> <repo>      # repo de contexto vira editável
-taskspace status --watch             # painel ao vivo no terminal
-taskspace check <task>               # commits e arquivos pendentes por repo
-taskspace diff <task> [--repo r]     # arquivos alterados desde a base
-taskspace prs <task>                 # estado dos PRs (gh)
-taskspace pr <task> [--title t] [--draft]   # push + um PR por repo, citando uns aos outros
-taskspace finish <task>              # PRs mergeados → remove worktrees e branches locais
-taskspace remove <task> [--delete-branches] [--force]
-taskspace sync-main [pasta | --from <ws>] [--dry-run] [--branch b]   # branch padrão + pull --ff-only em cada repo
-taskspace hooks install|uninstall|status
+taskspace create "<name>" --from <file.code-workspace> --edit repoA,repoB
+taskspace status --watch             # live session status
+taskspace bring <task> <repo> --items '[{"path":".env.local","kind":"ignored"}]'
+taskspace diff <task>                # files changed by the task
+taskspace pr <task> --draft          # push + one PR per repo, linked to each other
+taskspace finish <task>              # after the PRs are merged
+taskspace sync-main <folder> --dry-run
+taskspace --help
 ```
 
-## Na extensão
-
-- Painel **Taskspace** (barra lateral): `+` cria uma task a partir das pastas do workspace atual;
-  o ícone de sincronizar atualiza a branch padrão de todos os repos (simula antes e pede confirmação).
-- Clique direito na task: abrir janela, promover repo, ver alterações, criar PRs, finalizar, remover.
-- Clique num repo editável abre o diff dele; o ícone do GitHub abre o PR.
-- Requer `gh auth login` para PRs.
-
-## Onde ficam as coisas
-
-- `~/.taskspace/`: estado das sessões, índice das tasks, hook instalado (`bin/hook.js`).
-- `~/.claude/settings.json`: os hooks do Taskspace (marcados com `--taskspace-hook`); um backup por dia em `settings.json.taskspace-backup-AAAA-MM-DD`.
-- Arquivos pessoais novos ou não rastreados que vão para uma task ficam escondidos do git via `.git/info/exclude` (vale para a main também, enquanto a task existir) num bloco marcado com o nome da task, removido junto com ela.
-
-## Desenvolvimento
+## Development
 
 ```sh
 npm install
-npm run check    # typecheck + build (dist/extension.js, dist/cli.js, dist/hook.js)
+npm run check     # type-check + build (dist/extension.js, dist/cli.js, dist/hook.js)
+npm test          # end-to-end tests with real git repos in a temp folder
+npm run package   # taskspace.vsix
 ```
+
+User-facing text is in English in the code, wrapped in `t()`; the Portuguese translations live in `src/core/i18n.pt-br.ts` (a test fails if one is missing). Manifest strings are in `package.nls*.json`.
+
+## License
+
+[MIT](LICENSE)
