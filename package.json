@@ -1,0 +1,284 @@
+{
+  "name": "taskspace",
+  "displayName": "Taskspace",
+  "description": "Tasks paralelas com agentes: cada task é uma cópia isolada do workspace (worktrees) com status ao vivo de cada sessão.",
+  "version": "0.1.0",
+  "publisher": "local",
+  "private": true,
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.95.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "main": "./dist/extension.js",
+  "bin": {
+    "taskspace": "./dist/cli.js"
+  },
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "taskspace",
+          "title": "Taskspace",
+          "icon": "resources/taskspace.svg"
+        }
+      ]
+    },
+    "views": {
+      "taskspace": [
+        {
+          "id": "taskspace.tasks",
+          "name": "Tasks"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "taskspace.newTask",
+        "title": "Taskspace: Nova task",
+        "icon": "$(add)"
+      },
+      {
+        "command": "taskspace.refresh",
+        "title": "Taskspace: Atualizar",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "taskspace.openTask",
+        "title": "Taskspace: Abrir janela da task",
+        "icon": "$(empty-window)"
+      },
+      {
+        "command": "taskspace.promoteRepo",
+        "title": "Taskspace: Promover repo de contexto"
+      },
+      {
+        "command": "taskspace.removeTask",
+        "title": "Taskspace: Remover task"
+      },
+      {
+        "command": "taskspace.openSession",
+        "title": "Taskspace: Ir para a sessão"
+      },
+      {
+        "command": "taskspace.installHooks",
+        "title": "Taskspace: Instalar hooks do Claude Code"
+      },
+      {
+        "command": "taskspace.uninstallHooks",
+        "title": "Taskspace: Remover hooks do Claude Code"
+      },
+      {
+        "command": "taskspace.showChanges",
+        "title": "Taskspace: Ver alterações",
+        "icon": "$(diff-multiple)"
+      },
+      {
+        "command": "taskspace.createPrs",
+        "title": "Taskspace: Criar PRs"
+      },
+      {
+        "command": "taskspace.finishTask",
+        "title": "Taskspace: Finalizar task (PRs mergeados)"
+      },
+      {
+        "command": "taskspace.openPr",
+        "title": "Taskspace: Abrir PR no navegador",
+        "icon": "$(github)"
+      },
+      {
+        "command": "taskspace.bringFromMain",
+        "title": "Taskspace: Trazer arquivos da main…",
+        "icon": "$(desktop-download)"
+      },
+      {
+        "command": "taskspace.syncMain",
+        "title": "Taskspace: Atualizar a branch padrão dos repos",
+        "icon": "$(repo-sync)"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "taskspace.newTask",
+          "when": "view == taskspace.tasks",
+          "group": "navigation@1"
+        },
+        {
+          "command": "taskspace.syncMain",
+          "when": "view == taskspace.tasks",
+          "group": "navigation@2"
+        },
+        {
+          "command": "taskspace.refresh",
+          "when": "view == taskspace.tasks",
+          "group": "navigation@3"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "taskspace.openTask",
+          "when": "view == taskspace.tasks && viewItem == task",
+          "group": "inline"
+        },
+        {
+          "command": "taskspace.openTask",
+          "when": "view == taskspace.tasks && viewItem == task",
+          "group": "1_task@1"
+        },
+        {
+          "command": "taskspace.promoteRepo",
+          "when": "view == taskspace.tasks && viewItem == task",
+          "group": "1_task@2"
+        },
+        {
+          "command": "taskspace.removeTask",
+          "when": "view == taskspace.tasks && viewItem == task",
+          "group": "9_danger@1"
+        },
+        {
+          "command": "taskspace.showChanges",
+          "when": "view == taskspace.tasks && viewItem == task",
+          "group": "2_review@1"
+        },
+        {
+          "command": "taskspace.createPrs",
+          "when": "view == taskspace.tasks && viewItem == task",
+          "group": "2_review@2"
+        },
+        {
+          "command": "taskspace.finishTask",
+          "when": "view == taskspace.tasks && viewItem == task",
+          "group": "2_review@3"
+        },
+        {
+          "command": "taskspace.showChanges",
+          "when": "view == taskspace.tasks && viewItem =~ /^repo/",
+          "group": "inline@1"
+        },
+        {
+          "command": "taskspace.openPr",
+          "when": "view == taskspace.tasks && viewItem == repo.pr",
+          "group": "inline@2"
+        },
+        {
+          "command": "taskspace.bringFromMain",
+          "when": "view == taskspace.tasks && viewItem == task",
+          "group": "1_task@3"
+        },
+        {
+          "command": "taskspace.bringFromMain",
+          "when": "view == taskspace.tasks && viewItem =~ /^repo/",
+          "group": "inline@0"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "taskspace.openSession",
+          "when": "false"
+        },
+        {
+          "command": "taskspace.openPr",
+          "when": "false"
+        }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "taskspace.tasks",
+        "contents": "Nenhuma task ainda.\n[Nova task](command:taskspace.newTask)\nCada task é uma cópia isolada do workspace: worktrees para os repos que você vai alterar e os outros como contexto."
+      }
+    ],
+    "configuration": {
+      "title": "Taskspace",
+      "properties": {
+        "taskspace.cloneDependencies": {
+          "type": "boolean",
+          "default": true,
+          "description": "Clonar as pastas de dependências do checkout principal (APFS copy-on-write) ao criar worktrees."
+        },
+        "taskspace.dependencyDirs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "vendor",
+            "node_modules"
+          ],
+          "description": "Nomes das pastas de dependências clonadas para os worktrees."
+        },
+        "taskspace.personalFiles": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "CLAUDE.md",
+            "CLAUDE.local.md",
+            "AGENTS.md",
+            ".gitignore",
+            ".claude",
+            ".mcp.json",
+            ".env",
+            ".env.*"
+          ],
+          "description": "Arquivos pessoais levados para cada worktree mesmo sem commit (padrões estilo gitignore). Não entram nos commits da task."
+        },
+        "taskspace.tasksRoot": {
+          "type": "string",
+          "default": "",
+          "description": "Pasta onde as tasks são criadas (aceita ~). Vazio = ao lado da pasta comum dos repos (ex.: ~/code/produto → ~/code/produto.tasks)."
+        },
+        "taskspace.osNotifications": {
+          "type": "boolean",
+          "default": true,
+          "description": "Avisar pelo macOS quando uma sessão precisar de você e nenhuma janela do VS Code estiver em foco."
+        },
+        "taskspace.ignoredNoise": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            ".DS_Store",
+            "*.cache",
+            "*.log",
+            ".pytest_cache",
+            "__pycache__",
+            ".dart_tool",
+            ".gradle",
+            "build",
+            "dist",
+            "coverage",
+            ".next",
+            "ephemeral",
+            "public/build",
+            "public/hot",
+            "bootstrap/cache",
+            "storage/framework",
+            "storage/logs"
+          ],
+          "description": "Arquivos ignorados pelo git que não aparecem em \"Trazer arquivos da main\" (caches, builds, logs). Padrões estilo gitignore."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "watch": "node build.mjs --watch",
+    "typecheck": "tsc --noEmit",
+    "check": "npm run typecheck && npm run build"
+  },
+  "devDependencies": {
+    "@types/node": "20.17.6",
+    "@types/vscode": "1.95.0",
+    "esbuild": "0.24.0",
+    "typescript": "5.6.3"
+  }
+}
