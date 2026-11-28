@@ -460,7 +460,7 @@
     "typecheck": "tsc --noEmit",
     "check": "npm run typecheck && npm run build",
     "test": "node --test --test-reporter=spec test/taskspace.test.mjs test/i18n.test.mjs",
-    "package": "npx --yes @vscode/vsce@3.2.1 package -o taskspace.vsix"
+    "package": "npx --yes @vscode/vsce@4.1.1 package -o taskspace.vsix"
   },
   "devDependencies": {
     "@types/node": "20.17.6",

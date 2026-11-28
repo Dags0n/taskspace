@@ -91,6 +91,20 @@ npm run package   # taskspace.vsix
 
 User-facing text is in English in the code, wrapped in `t()`; the Portuguese translations live in `src/core/i18n.pt-br.ts` (a test fails if one is missing). Manifest strings are in `package.nls*.json`.
 
+## Releasing
+
+`.github/workflows/release.yml` publishes a version when a `vX.Y.Z` tag is pushed: it checks that the tag matches `package.json`, runs the checks and tests, publishes to the VS Code Marketplace (and to Open VSX when enabled), and creates a GitHub Release with the `.vsix` and the CHANGELOG notes. No tokens are stored: both registries trust the workflow through OIDC (Trusted Publishing).
+
+One-time setup: on [marketplace.visualstudio.com/manage](https://marketplace.visualstudio.com/manage), open the publisher, **Trusted Publishing → Create**, and enter the repository owner, the repository and the workflow `release.yml`. For Open VSX, add this repository as a trusted publisher of the namespace and set the repository variable `OPENVSX_ENABLED` to `true`.
+
+Each release:
+
+```sh
+# add a "## X.Y.Z" section to CHANGELOG.md and commit it, then:
+npm version patch        # or minor / major: bumps package.json, commits and tags vX.Y.Z
+git push --follow-tags
+```
+
 ## License
 
 [MIT](LICENSE)

@@ -1,0 +1,49 @@
+# Publica uma versão quando uma tag vX.Y.Z é enviada.
+# Sem tokens guardados: o Marketplace e o Open VSX confiam neste workflow via OIDC (Trusted Publishing).
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write # criar o GitHub Release
+  id-token: write # Trusted Publishing (OIDC)
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+
+      - name: Tag matches package.json
+        run: |
+          v=$(node -p "require('./package.json').version")
+          if [ "v$v" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match package.json version $v"
+            exit 1
+          fi
+
+      - run: npm run check
+      - run: npm test
+      - run: npm run package
+
+      - name: Publish to the VS Code Marketplace
+        run: npx --yes @vscode/vsce@4.1.1 publish --oidc --packagePath taskspace.vsix
+
+      - name: Publish to Open VSX
+        if: vars.OPENVSX_ENABLED == 'true'
+        run: npx --yes ovsx@1.4.0 publish --packagePath taskspace.vsix --skip-duplicate
+
+      - name: GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          awk -v v="$v" '$0 == "## " v {f=1; next} /^## /{f=0} f' CHANGELOG.md > notes.md
+          gh release create "$GITHUB_REF_NAME" taskspace.vsix --title "$GITHUB_REF_NAME" --notes-file notes.md

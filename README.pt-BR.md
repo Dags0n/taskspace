@@ -54,6 +54,16 @@ O painel e as mensagens seguem o idioma do VS Code; para escolher outro, use a c
 
 Tudo também funciona pelo terminal: `node <este-repo>/dist/cli.js --help`.
 
+## Publicando uma versão
+
+Uma tag `vX.Y.Z` enviada ao GitHub dispara `.github/workflows/release.yml`: ele confere a versão, roda os testes, publica no Marketplace (e no Open VSX, se ativado) e cria um Release com o `.vsix`. Sem tokens guardados: a publicação usa OIDC (Trusted Publishing).
+
+```sh
+# acrescente uma seção "## X.Y.Z" no CHANGELOG.md e faça commit, depois:
+npm version patch        # ou minor / major: sobe a versão, faz commit e cria a tag vX.Y.Z
+git push --follow-tags
+```
+
 ## Licença
 
 [MIT](LICENSE)
