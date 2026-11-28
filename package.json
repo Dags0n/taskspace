@@ -3,7 +3,7 @@
   "displayName": "Taskspace",
   "description": "%description%",
   "version": "0.2.0",
-  "publisher": "local",
+  "publisher": "dags0n",
   "license": "MIT",
   "icon": "resources/icon.png",
   "galleryBanner": {
@@ -433,7 +433,7 @@
     "typecheck": "tsc --noEmit",
     "check": "npm run typecheck && npm run build",
     "test": "node --test --test-reporter=spec test/taskspace.test.mjs test/i18n.test.mjs",
-    "package": "vsce package --allow-missing-repository --skip-license -o taskspace.vsix"
+    "package": "npx --yes @vscode/vsce@3.2.1 package -o taskspace.vsix"
   },
   "devDependencies": {
     "@types/node": "20.17.6",
