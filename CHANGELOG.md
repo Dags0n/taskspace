@@ -2,7 +2,7 @@
 
 ## 0.4.0
 
-- ⚙ button at the top of the Taskspace view with quick settings: language, system notifications, Claude Code hooks, dependency copying, tasks folder, personal files and the update confirmation, each changed with one click.
+- ⚙ button at the top of the Taskspace view with quick settings: language, system notifications, session hooks, dependency copying, tasks folder, personal files and the update confirmation, each changed with one click.
 - **Change Language…** in the view menu.
 
 ## 0.3.0
