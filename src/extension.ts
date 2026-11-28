@@ -1086,6 +1086,171 @@ async function finishTaskCmd(task: Task, refresh: () => void): Promise<void> {
   await runRemoval(task, ['finish', task.id], info.window, refresh);
 }
 
+// ---------- configurações rápidas ----------
+
+function cfg(): vscode.WorkspaceConfiguration {
+  return vscode.workspace.getConfiguration('taskspace');
+}
+
+async function setCfg(key: string, value: unknown): Promise<void> {
+  await cfg().update(key, value, vscode.ConfigurationTarget.Global);
+}
+
+function openAllSettings(query = `@ext:${extCtx.extension.id}`): Thenable<unknown> {
+  return vscode.commands.executeCommand('workbench.action.openSettings', query);
+}
+
+function languageName(pref: string): string {
+  if (pref === 'en') return 'English';
+  if (pref === 'pt-br') return 'Português (Brasil)';
+  return t('Automatic (follows VS Code: {0})', vscode.env.language);
+}
+
+async function chooseLanguage(): Promise<void> {
+  const cur = cfg().get<string>('language', 'auto');
+  const items = [
+    { value: 'auto', label: t('Automatic'), description: t('follows VS Code ({0})', vscode.env.language) },
+    { value: 'en', label: 'English', description: '' },
+    { value: 'pt-br', label: 'Português (Brasil)', description: '' },
+  ].map((i) => ({ ...i, label: `${i.value === cur ? '$(check)' : '$(blank)'} ${i.label}` }));
+  const pick = await vscode.window.showQuickPick(items, {
+    title: t('Taskspace language'),
+    placeHolder: t('Language of the panel, messages and notifications'),
+  });
+  if (pick && pick.value !== cur) await setCfg('language', pick.value);
+}
+
+type SettingItem = vscode.QuickPickItem & { run?: () => Promise<'stay' | 'close'> };
+
+/**
+ * Menu de configurações rápidas (botão de engrenagem): cada item mostra o valor atual e muda com
+ * um clique; depois de um interruptor o menu continua aberto, para ajustar vários de uma vez.
+ */
+async function quickSettings(refresh: () => void): Promise<void> {
+  const onOff = (v: boolean) => (v ? t('on') : t('off'));
+  const toggle = (key: string, def: boolean) => async () => {
+    await setCfg(key, !cfg().get<boolean>(key, def));
+    return 'stay' as const;
+  };
+  const build = (): SettingItem[] => {
+    let hooks: HooksStatus;
+    try {
+      hooks = hooksStatus();
+    } catch {
+      hooks = 'missing';
+    }
+    const root = cfg().get<string>('tasksRoot', '');
+    return [
+      { label: t('General'), kind: vscode.QuickPickItemKind.Separator },
+      {
+        label: `$(globe) ${t('Language')}`,
+        description: languageName(cfg().get<string>('language', 'auto')),
+        run: async () => {
+          await chooseLanguage();
+          return 'close';
+        },
+      },
+      {
+        label: `$(bell) ${t('System notifications')}`,
+        description: onOff(cfg().get<boolean>('osNotifications', true)),
+        detail: t('Notify when a session needs you and VS Code is not focused'),
+        run: toggle('osNotifications', true),
+      },
+      {
+        label: `$(plug) ${t('Claude Code hooks')}`,
+        description: hooks === 'ok' ? t('installed') : hooks === 'stale' ? t('outdated') : t('off'),
+        detail: t('Session status and the edit guard depend on them'),
+        run: async () => {
+          if (hooks === 'ok') {
+            const REMOVE = t('Remove hooks');
+            const pick = await vscode.window.showWarningMessage(
+              t('Remove the Claude Code hooks? Session status and the edit guard stop working until you install them again.'),
+              { modal: true },
+              REMOVE,
+            );
+            if (pick === REMOVE) await vscode.commands.executeCommand('taskspace.uninstallHooks');
+          } else {
+            await installHooksCmd(refresh);
+          }
+          return 'stay';
+        },
+      },
+      { label: t('Tasks'), kind: vscode.QuickPickItemKind.Separator },
+      {
+        label: `$(package) ${t('Copy dependencies into new tasks')}`,
+        description: onOff(cfg().get<boolean>('cloneDependencies', true)),
+        detail: t('vendor, node_modules... (instant copy-on-write clone when the disk supports it)'),
+        run: toggle('cloneDependencies', true),
+      },
+      {
+        label: `$(folder) ${t('Tasks folder')}`,
+        description: root || t('next to your repos'),
+        run: async () => {
+          const value = await vscode.window.showInputBox({
+            title: t('Tasks folder'),
+            prompt: t('Where new tasks are created. Leave empty to create them next to your repos. ~ is allowed.'),
+            value: root,
+            placeHolder: t('e.g. ~/tasks'),
+          });
+          if (value !== undefined) await setCfg('tasksRoot', value.trim());
+          return 'close';
+        },
+      },
+      {
+        label: `$(pin) ${t('Personal files')}`,
+        description: t('{0} pattern(s)', (cfg().get<string[]>('personalFiles') ?? []).length),
+        detail: t('Files that follow you into every task and stay out of commits'),
+        run: async () => {
+          await openAllSettings('taskspace.personalFiles');
+          return 'close';
+        },
+      },
+      {
+        label: `$(repo-sync) ${t('Ask before updating the default branch')}`,
+        description: onOff(cfg().get<boolean>('syncMain.confirm', false)),
+        detail: t('Show a dry run and ask for confirmation before updating all repos'),
+        run: toggle('syncMain.confirm', false),
+      },
+      { label: '', kind: vscode.QuickPickItemKind.Separator },
+      {
+        label: `$(question) ${t('Getting started')}`,
+        run: async () => {
+          await openWalkthrough();
+          return 'close';
+        },
+      },
+      {
+        label: `$(settings-gear) ${t('All Taskspace settings…')}`,
+        run: async () => {
+          await openAllSettings();
+          return 'close';
+        },
+      },
+    ];
+  };
+
+  const qp = vscode.window.createQuickPick<SettingItem>();
+  qp.title = t('Taskspace settings');
+  qp.placeholder = t('Pick a setting to change it');
+  qp.items = build();
+  qp.onDidAccept(async () => {
+    const item = qp.selectedItems[0];
+    if (!item?.run) return;
+    const index = qp.items.indexOf(item);
+    qp.busy = true;
+    const next = await item.run();
+    qp.busy = false;
+    if (next === 'close') {
+      qp.hide();
+      return;
+    }
+    qp.items = build();
+    qp.activeItems = [qp.items[index]].filter(Boolean);
+  });
+  qp.onDidHide(() => qp.dispose());
+  qp.show();
+}
+
 // ---------- hooks ----------
 
 async function ensureHooks(ctx: vscode.ExtensionContext, refresh: () => void): Promise<void> {
@@ -1265,6 +1430,8 @@ export function activate(ctx: vscode.ExtensionContext): void {
     vscode.commands.registerCommand('taskspace.refresh', refresh),
     vscode.commands.registerCommand('taskspace.newTask', newTask),
     vscode.commands.registerCommand('taskspace.gettingStarted', openWalkthrough),
+    vscode.commands.registerCommand('taskspace.settings', () => quickSettings(refresh)),
+    vscode.commands.registerCommand('taskspace.changeLanguage', () => chooseLanguage()),
     vscode.commands.registerCommand('taskspace.openSession', (s: SessionState) => openSession(s, provider.tasks)),
     vscode.commands.registerCommand('taskspace.openTask', (node?: Node) => {
       const task = taskOf(node);

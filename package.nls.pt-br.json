@@ -44,5 +44,7 @@
   "config.language": "Idioma do painel, das mensagens e dos avisos do Taskspace. Os nomes dos comandos e as descrições das configurações sempre seguem o idioma do VS Code.",
   "config.language.auto": "Automático",
   "config.language.auto.description": "Segue o idioma do VS Code.",
-  "config.syncMainConfirm": "Mostrar uma simulação e pedir confirmação antes de **Atualizar a branch padrão de todos os repos**. Desligado, a atualização roda na hora; continua só com fast-forward, sem trocar de branch por cima de alteração sem commit que dê conflito, e pulando repos com o Claude trabalhando."
+  "config.syncMainConfirm": "Mostrar uma simulação e pedir confirmação antes de **Atualizar a branch padrão de todos os repos**. Desligado, a atualização roda na hora; continua só com fast-forward, sem trocar de branch por cima de alteração sem commit que dê conflito, e pulando repos com o Claude trabalhando.",
+  "cmd.settings": "Configurações…",
+  "cmd.changeLanguage": "Mudar idioma…"
 }

@@ -52,6 +52,8 @@ Taskspace has no server and sends nothing anywhere; only `git` and `gh`, which y
 
 ## Settings
 
+The ⚙ button at the top of the Taskspace view opens **quick settings**: language, notifications, hooks, dependencies, tasks folder and more, each changed with one click. The full list is below and in VS Code's settings.
+
 | Setting | Default | Description |
 | --- | --- | --- |
 | `taskspace.personalFiles` | `CLAUDE.md`, `.env`, `.claude`... | Files that follow you into every task, kept out of commits. The 📌 button in *Bring Files from Main* adds to it. |

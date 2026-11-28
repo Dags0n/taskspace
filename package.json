@@ -2,7 +2,7 @@
   "name": "taskspace",
   "displayName": "Taskspace",
   "description": "%description%",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "publisher": "dags0n",
   "license": "MIT",
   "icon": "resources/icon.png",
@@ -159,6 +159,18 @@
         "title": "%cmd.gettingStarted%",
         "category": "Taskspace",
         "icon": "$(question)"
+      },
+      {
+        "command": "taskspace.settings",
+        "title": "%cmd.settings%",
+        "category": "Taskspace",
+        "icon": "$(settings-gear)"
+      },
+      {
+        "command": "taskspace.changeLanguage",
+        "title": "%cmd.changeLanguage%",
+        "category": "Taskspace",
+        "icon": "$(globe)"
       }
     ],
     "menus": {
@@ -177,6 +189,16 @@
           "command": "taskspace.refresh",
           "when": "view == taskspace.tasks",
           "group": "navigation@3"
+        },
+        {
+          "command": "taskspace.settings",
+          "when": "view == taskspace.tasks",
+          "group": "navigation@4"
+        },
+        {
+          "command": "taskspace.changeLanguage",
+          "when": "view == taskspace.tasks",
+          "group": "z_help@0"
         },
         {
           "command": "taskspace.gettingStarted",

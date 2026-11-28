@@ -44,5 +44,7 @@
   "config.language": "Language of Taskspace's panel, messages and notifications. Command names and setting descriptions always follow VS Code's display language.",
   "config.language.auto": "Automatic",
   "config.language.auto.description": "Follow VS Code's display language.",
-  "config.syncMainConfirm": "Show a dry run and ask before **Update Default Branch of All Repos**. When off, the update runs right away; it still only fast-forwards, never switches branches over conflicting uncommitted changes, and skips repos where Claude is working."
+  "config.syncMainConfirm": "Show a dry run and ask before **Update Default Branch of All Repos**. When off, the update runs right away; it still only fast-forwards, never switches branches over conflicting uncommitted changes, and skips repos where Claude is working.",
+  "cmd.settings": "Settings…",
+  "cmd.changeLanguage": "Change Language…"
 }

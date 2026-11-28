@@ -46,9 +46,9 @@ O guia **Primeiros passos** (`?` na view do Taskspace) mostra os mesmos passos d
 
 O Taskspace não tem servidor e não envia nada para lugar nenhum; só o `git` e o `gh`, que você já usa, falam com os seus remotes.
 
-## Idioma
+## Configurações e idioma
 
-O painel e as mensagens seguem o idioma do VS Code; para escolher outro, use a configuração **Taskspace › Language** (Automático, English ou Português).
+O botão ⚙ no topo da view do Taskspace abre as **configurações rápidas**: idioma, avisos, hooks, dependências, pasta das tasks e mais, cada uma mudada com um clique. O idioma do painel e das mensagens segue o do VS Code por padrão; troque por ali para English ou Português (Brasil).
 
 ## Linha de comando
 
