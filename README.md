@@ -14,10 +14,10 @@ Working with an agent on one task at a time is slow; working on several at once 
 
 ## Features
 
-- **Tasks across many repos.** Create a task from the folders open in VS Code (one folder or a multi-root workspace). Pick the repos it will change: ✏️ editable repos get a worktree, 👁 context repos stay as they are so the agent still sees the whole system. Each task opens in its own window.
+- **Tasks across many repos.** Create a task from the folders open in VS Code: one repo, a parent folder with your repos inside it, or a multi-root workspace. With a parent folder, Claude in the task still gets its `CLAUDE.md` and knows where its shared files (`docker-compose.yml`, docs...) are. Pick the repos it will change: ✏️ editable repos get a worktree, 👁 context repos stay as they are so the agent still sees the whole system. Each task opens in its own window.
 - **Your local setup comes along.** Personal files (`.env`, `.claude/`, a local `CLAUDE.md`...) are copied into each worktree and kept out of the task's commits. Dependency folders (`node_modules`, `vendor`) are copied too, using copy-on-write cloning when the disk supports it (APFS, Btrfs, XFS).
 - **Live session status.** See which Claude session is 🔵 working, 🟡 needs you (permission, question, plan approval), ✅ done or 🔴 failed. The status bar counts who needs you, and you get a notification when a session stops, even if VS Code is in the background.
-- **Edit guard.** Claude is blocked from editing context repos or the main checkout of an editable repo, and told which worktree path to use instead.
+- **Edit guard.** Claude is blocked from editing context repos, the main checkout of an editable repo or the shared files of the parent folder, and told which worktree path to use instead.
 - **Bring files from main.** Need uncommitted work from your main checkout? Pick the files; Taskspace applies just your local diff (with a 3-way merge if main moved on) or copies untracked and ignored files.
 - **Review and ship.** Review a task's changes in VS Code's changes editor, open one PR per repo with the PRs linked to each other, and **Finish** the task after the merge to clean up worktrees and branches. Nothing with pending work is ever deleted without an explicit choice.
 - **Keep main up to date.** One click checks out the default branch and fast-forwards all repos at once (turn on `taskspace.syncMain.confirm` to see a dry run first). Repos where Claude is working, or where uncommitted work would conflict, are skipped.
@@ -33,7 +33,7 @@ Works on macOS, Linux and Windows, and in remote windows (SSH, WSL, containers),
 
 ## Getting started
 
-1. Open your repositories in VS Code.
+1. Open your repositories in VS Code (a single repo, the folder that contains them, or a multi-root workspace).
 2. Open the **Taskspace** view in the activity bar and accept installing the Claude Code hooks (or run **Taskspace: Install Claude Code Hooks**).
 3. Click **+** to create a task: name it, check the repos it will change, choose any local changes to bring along.
 4. The task opens in a new window. Start Claude there and switch to something else; Taskspace tells you when it needs you.

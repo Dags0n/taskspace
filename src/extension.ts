@@ -26,7 +26,7 @@ import {
   stateLabel,
   timeAgo,
 } from './core/sessions';
-import { SourceFolder, Task, TaskRepo, findTaskForPath, listTasks, slugify } from './core/task';
+import { SourceFolder, Task, TaskRepo, expandSources, findTaskForPath, listTasks, refreshClaudeMd, slugify, taskParents } from './core/task';
 
 const windowId = crypto.randomUUID();
 let cliPath = '';
@@ -404,13 +404,18 @@ async function openSession(s: SessionState, tasks: Task[]): Promise<void> {
   await vscode.env.openExternal(sessionUri(s.sessionId));
 }
 
-/** Pastas que viram a base da task: as do workspace atual (ou as originais, se esta janela já for uma task). */
+/**
+ * Pastas que viram a base da task: as do workspace atual (ou as originais, se esta janela já for uma task).
+ * Uma pasta pai que não é repo vira os repos que estão dentro dela.
+ */
 function currentSources(): SourceFolder[] {
   const task = currentTask();
-  if (task) return task.repos.map((r) => ({ id: r.id, path: r.source }));
-  return (vscode.workspace.workspaceFolders ?? [])
-    .filter((f) => f.uri.scheme === 'file')
-    .map((f) => ({ id: path.basename(f.uri.fsPath), path: f.uri.fsPath }));
+  if (task) return task.repos.map((r) => ({ id: r.id, path: r.source, parent: r.parent }));
+  return expandSources(
+    (vscode.workspace.workspaceFolders ?? [])
+      .filter((f) => f.uri.scheme === 'file')
+      .map((f) => ({ id: path.basename(f.uri.fsPath), path: f.uri.fsPath })),
+  );
 }
 
 async function newTask(): Promise<void> {
@@ -418,7 +423,7 @@ async function newTask(): Promise<void> {
   if (!sources.length) {
     const OPEN = t('Open Folder…');
     const pick = await vscode.window.showWarningMessage(
-      t('Taskspace creates a task from the folders open in this window. Open your repositories first (one folder, or several in a multi-root workspace).'),
+      t('Taskspace creates a task from the folders open in this window. Open your repositories first: one repo, a folder that contains your repos, or several folders in a multi-root workspace.'),
       OPEN,
     );
     if (pick === OPEN) await vscode.commands.executeCommand('workbench.action.files.openFolder');
@@ -452,7 +457,7 @@ async function newTask(): Promise<void> {
   );
   const repos = infos.filter((i) => i.branch !== undefined);
   if (!repos.length) {
-    void vscode.window.showWarningMessage(t('None of the folders in this window is a git repository.'));
+    void vscode.window.showWarningMessage(t('No git repository found in the folders of this window or in their subfolders.'));
     return;
   }
   const picks = await vscode.window.showQuickPick(
@@ -1400,6 +1405,29 @@ export function activate(ctx: vscode.ExtensionContext): void {
     fs.watch(REQUESTS_DIR, () => handleRequests()),
     fs.watch(NOTICES_DIR, () => handleNotices()),
   ];
+  // Janela de task: o CLAUDE.md dela leva uma cópia das instruções da pasta pai dos repos; mantém em dia.
+  const thisTask = currentTask();
+  if (thisTask) {
+    let pending: NodeJS.Timeout | undefined;
+    const refreshMemory = () => {
+      clearTimeout(pending);
+      pending = setTimeout(() => {
+        try {
+          refreshClaudeMd(thisTask.dir);
+        } catch {
+          /* ignora: tenta de novo na próxima mudança */
+        }
+      }, 300);
+    };
+    refreshMemory();
+    for (const parent of taskParents(thisTask)) {
+      try {
+        watchers.push(fs.watch(parent, refreshMemory));
+      } catch {
+        /* a pasta pai sumiu */
+      }
+    }
+  }
   const tick = setInterval(refresh, 30_000);
 
   const taskOf = (node?: Node): Task | undefined => (node?.kind === 'task' ? node.task : node?.kind === 'repo' ? node.task : currentTask());

@@ -310,6 +310,52 @@ test('sync-main: dry run, then updates only what is safe', (t) => {
   assert.ok(fs.existsSync(path.join(feature, 'other.txt')));
 });
 
+test('parent folder: a folder that is not a repo stands for the repos inside it', (t) => {
+  const s = sandbox();
+  t.after(s.cleanup);
+  const api = s.repo('api');
+  const web = s.repo('web');
+  const parent = path.dirname(api);
+  s.write(path.join(parent, 'notes.md'), 'loose file\n');
+  s.write(path.join(parent, 'compose.yml'), 'services: {}\n');
+  s.write(path.join(parent, 'CLAUDE.md'), '# Produto\n\nRun docker compose up from here.\n');
+  fs.mkdirSync(path.join(parent, 'plain')); // pasta comum, não é repo
+  fs.mkdirSync(path.join(parent, '.hidden', '.git'), { recursive: true });
+  // o repo aberto direto e também dentro da pasta pai aparece uma vez só
+  const folders = JSON.stringify([{ id: 'proj', path: parent }, { id: 'web', path: web }]);
+
+  // HOME dentro do sandbox: a pasta padrão das tasks (ao lado da pasta pai) fica nele
+  const task = s.cliJsonEnv(
+    { HOME: s.R, USERPROFILE: s.R },
+    'create', 'from-parent', '--sources', folders, '--edit', 'api', '--options', JSON.stringify({ withDeps: false }),
+  );
+  assert.deepEqual(task.repos.map((r) => [r.id, r.role, r.source]), [['api', 'edit', api], ['web', 'context', web]]);
+  assert.equal(task.dir, path.join(`${parent}.tasks`, 'from-parent'), 'tasks go next to the parent folder, not inside it');
+  assert.equal(s.git(path.join(task.dir, 'api'), 'branch', '--show-current'), 'task/from-parent');
+
+  // as instruções e os arquivos soltos da pasta pai chegam ao Claude da task
+  const md = () => fs.readFileSync(path.join(task.dir, 'CLAUDE.md'), 'utf8');
+  assert.match(md(), /Run docker compose up from here\./);
+  assert.ok(md().includes(`Shared folder \`${parent}\``));
+  assert.match(md(), /Other files there: `compose\.yml`, `notes\.md`, `plain\/`\n/, 'repos and hidden files are not listed');
+  // e são só leitura para ele
+  const wt = path.join(task.dir, 'api');
+  const pre = (file) => s.hook({ hook_event_name: 'PreToolUse', session_id: 'p', cwd: wt, tool_name: 'Edit', tool_input: { file_path: file } });
+  assert.match(pre(path.join(parent, 'compose.yml')), /shared folder/);
+  assert.match(pre(path.join(api, 'f.txt')), /MAIN checkout/);
+  assert.equal(pre(path.join(wt, 'f.txt')), '');
+  // a cópia acompanha mudanças no CLAUDE.md da pasta pai quando a task é regravada
+  s.write(path.join(parent, 'CLAUDE.md'), 'Use make dev now.\n');
+  s.cliJson('promote', 'from-parent', 'web');
+  assert.match(md(), /Use make dev now\./);
+  assert.doesNotMatch(md(), /docker compose/);
+
+  const res = s.cliJson('sync-main', '--sources', folders, '--dry-run');
+  assert.deepEqual(res.map((r) => r.id), ['api', 'web']);
+  const def = s.cliJson('sync-main', parent, '--dry-run');
+  assert.deepEqual(def.map((r) => r.id), ['api', 'web']);
+});
+
 test('sync-main: skips repos where Claude is working', (t) => {
   const s = sandbox();
   t.after(s.cleanup);

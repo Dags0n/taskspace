@@ -33,6 +33,8 @@ export interface TaskRepo {
   sync?: SyncReport;
   /** arquivos trazidos do working tree da main (na criação ou depois) */
   brought?: BringReport;
+  /** pasta pai aberta no VS Code de onde o repo veio (os arquivos soltos dela são compartilhados, só leitura) */
+  parent?: string;
 }
 
 export interface Task {
@@ -58,6 +60,55 @@ export interface TaskOptions {
 export interface SourceFolder {
   id: string;
   path: string;
+  /** pasta aberta no VS Code de onde o repo veio, quando ela é uma pasta pai com vários repos dentro */
+  parent?: string;
+}
+
+/** Raiz de um repo (pasta .git) ou de um worktree/submódulo (arquivo .git). Só olha o disco, sem rodar git. */
+function hasDotGit(dir: string): boolean {
+  return fs.existsSync(path.join(dir, '.git'));
+}
+
+/** Repos nas subpastas diretas de `dir` (segue links simbólicos, ignora pastas ocultas), em ordem alfabética. */
+export function childRepos(dir: string): string[] {
+  let names: string[];
+  try {
+    names = fs.readdirSync(dir).filter((n) => !n.startsWith('.'));
+  } catch {
+    return [];
+  }
+  return names
+    .sort()
+    .map((n) => path.join(dir, n))
+    .filter((p) => {
+      try {
+        return fs.statSync(p).isDirectory() && hasDotGit(p);
+      } catch {
+        return false;
+      }
+    });
+}
+
+/**
+ * Cada pasta aberta pode ser um repo ou uma pasta pai com vários repos (~/code/produto com api/, web/...).
+ * A pasta pai que não é repo vira os repos das subpastas diretas; as demais ficam como estão. Um repo aberto
+ * direto e também dentro de uma pasta pai aparece uma vez só.
+ */
+export function expandSources(folders: SourceFolder[]): SourceFolder[] {
+  const out: SourceFolder[] = [];
+  const seen = new Set<string>();
+  const add = (s: SourceFolder) => {
+    const key = realpathSafe(s.path);
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(s);
+  };
+  for (const f of folders) {
+    const children = hasDotGit(f.path) ? [] : childRepos(f.path);
+    if (!children.length) add(f);
+    for (const p of children) add({ id: path.basename(p), path: p, parent: f.path });
+  }
+  return out;
 }
 
 export function slugify(name: string): string {
@@ -94,9 +145,12 @@ function commonAncestor(paths: string[]): string {
   return parts.join(path.sep) || path.sep;
 }
 
-/** Por padrão as tasks ficam ao lado da pasta comum dos repos: ~/code/produto → ~/code/produto.tasks */
+/**
+ * Por padrão as tasks ficam ao lado da pasta comum das pastas abertas: ~/code/produto → ~/code/produto.tasks.
+ * Para repos que vieram de uma pasta pai conta a pasta pai, para as tasks não irem parar dentro dela.
+ */
 export function defaultTasksRoot(sources: SourceFolder[]): string {
-  const common = commonAncestor(sources.map((s) => s.path));
+  const common = commonAncestor(sources.map((s) => s.parent ?? s.path));
   const home = os.homedir();
   if (common === path.sep || common === home || !isInside(common, home)) return path.join(home, 'taskspace-tasks');
   return `${common}.tasks`;
@@ -141,6 +195,57 @@ export function getTask(id: string): Task {
   return found;
 }
 
+/** Pastas pai de onde vieram os repos da task (ver SourceFolder.parent). */
+export function taskParents(task: Task): string[] {
+  return [...new Set(task.repos.map((r) => r.parent).filter((p): p is string => !!p))];
+}
+
+/** Instruções que o Claude leria na pasta pai, se rodasse nela. */
+const PARENT_MEMORY = ['CLAUDE.md', 'CLAUDE.local.md'];
+const MAX_LOOSE = 40;
+
+function isDir(p: string): boolean {
+  try {
+    return fs.statSync(p).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/** A pasta pai não vai para a janela da task: o CLAUDE.md conta onde ela está, o que tem nela e copia as instruções dela. */
+function renderParent(task: Task, parent: string): string[] {
+  const repos = new Set(childRepos(parent).map((p) => path.basename(p)));
+  let names: string[] = [];
+  try {
+    names = fs.readdirSync(parent);
+  } catch {
+    return [];
+  }
+  const loose = names
+    .filter((n) => !n.startsWith('.') && !repos.has(n) && !PARENT_MEMORY.includes(n) && !isInside(task.dir, path.join(parent, n)))
+    .sort()
+    .map((n) => `\`${n}${isDir(path.join(parent, n)) ? '/' : ''}\``);
+  const lines = [
+    `## Shared folder \`${parent}\``,
+    "The repos above live in this folder, which the user opened in VS Code. Its other files are shared by every task and are not versioned: read them freely (they often explain how the repos fit together and how to run the system), but do not modify them. Relative paths in the instructions below are relative to this folder.",
+    '',
+  ];
+  if (loose.length) {
+    const more = loose.length > MAX_LOOSE ? `, … (${loose.length - MAX_LOOSE} more)` : '';
+    lines.push(`Other files there: ${loose.slice(0, MAX_LOOSE).join(', ')}${more}`, '');
+  }
+  for (const name of PARENT_MEMORY) {
+    let text: string;
+    try {
+      text = fs.readFileSync(path.join(parent, name), 'utf8').trim();
+    } catch {
+      continue;
+    }
+    if (text) lines.push(`### Instructions from \`${path.join(parent, name)}\` (copy kept up to date by Taskspace)`, '', text, '');
+  }
+  return lines;
+}
+
 function renderClaudeMd(task: Task): string {
   const edits = task.repos.filter((r) => r.role === 'edit');
   const contexts = task.repos.filter((r) => r.role === 'context');
@@ -164,6 +269,7 @@ function renderClaudeMd(task: Task): string {
     `- Commit on the \`task/${task.id}\` branch of each editable repo.`,
     '- Other tasks may be running at the same time against the same local database/ports; be careful with destructive migrations and fixed ports.',
     '',
+    ...taskParents(task).flatMap((p) => renderParent(task, p)),
   ];
   return lines.join('\n');
 }
@@ -181,6 +287,20 @@ function renderWorkspace(task: Task): string {
     },
   };
   return JSON.stringify(ws, null, 2) + '\n';
+}
+
+/** Regera o CLAUDE.md da task a partir do task.json (ex.: o CLAUDE.md da pasta pai mudou). Só grava se mudou. */
+export function refreshClaudeMd(dir: string): void {
+  const task = loadTask(dir);
+  if (!task) return;
+  const file = path.join(dir, 'CLAUDE.md');
+  const next = renderClaudeMd(task);
+  try {
+    if (fs.readFileSync(file, 'utf8') === next) return;
+  } catch {
+    /* ainda não existe */
+  }
+  fs.writeFileSync(file, next);
 }
 
 function saveTask(task: Task): void {
@@ -267,7 +387,7 @@ export function createTask(opts: CreateOptions): Task {
     sourceWorkspace: opts.sourceWorkspace,
     options: { personal: opts.personal, deps: opts.deps, withDeps: opts.withDeps !== false },
     createdAt: new Date().toISOString(),
-    repos: ordered.map((s) => ({ id: s.id, source: s.path, role: 'context' as RepoRole })),
+    repos: ordered.map((s) => ({ id: s.id, source: s.path, role: 'context' as RepoRole, parent: s.parent })),
   };
   saveTask(task);
   log(t('Task {0} in {1}', id, dir));

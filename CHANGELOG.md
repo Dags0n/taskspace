@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.0
+
+- Works with a parent folder: open the folder that contains your repos (not a repo itself) and Taskspace uses the repos in its subfolders, both for new tasks and for **Update Default Branch of All Repos**. Tasks go next to that folder (`<folder>.tasks`).
+- The task's `CLAUDE.md` carries the parent folder's `CLAUDE.md` / `CLAUDE.local.md` (kept up to date while the task window is open) and tells Claude where the folder's shared files are. The edit guard keeps those shared files read-only inside tasks, since they are not versioned and every task sees the same copy.
+
 ## 0.4.0
 
 - ⚙ button at the top of the Taskspace view with quick settings: language, system notifications, session hooks, dependency copying, tasks folder, personal files and the update confirmation, each changed with one click.

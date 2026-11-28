@@ -8,7 +8,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { DEBUG_FLAG, HOOK_LOG, isInside, readJson, realpathSafe, writeJsonAtomic } from './core/paths';
 import { SessionState, WAITING_TOOLS, applyEvent, sessionFile } from './core/sessions';
-import { Task, findTaskForPath } from './core/task';
+import { Task, findTaskForPath, taskParents } from './core/task';
 
 const LOG_MAX = 5 * 1024 * 1024;
 
@@ -63,6 +63,14 @@ function guard(input: any, task: Task | undefined): string | undefined {
     const equivalent = path.join(r.worktree ?? task.dir, path.relative(src, abs));
     return deny(
       `This path is in the MAIN checkout of "${r.id}", outside the task. In this task, edit the worktree instead: ${equivalent}`,
+    );
+  }
+  // Arquivos soltos da pasta pai dos repos: compartilhados por todas as tasks e sem git, não há como isolar.
+  const dir = realpathSafe(task.dir);
+  for (const parent of taskParents(task)) {
+    if (!isInside(abs, realpathSafe(parent)) || isInside(abs, dir)) continue;
+    return deny(
+      `"${parent}" is the shared folder the repos of task "${task.id}" live in. Its files are shared by every task and are not versioned, so do not modify them from this task: tell the user what to change there instead.`,
     );
   }
   return undefined;

@@ -1,4 +1,3 @@
-import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { listLocalChanges } from './core/bring';
 import { isRepoRoot } from './core/git';
@@ -16,8 +15,10 @@ import {
   activeSessions,
   bringToTask,
   checkTask,
+  childRepos,
   createTask,
   expandPath,
+  expandSources,
   getTask,
   listTasks,
   promoteRepo,
@@ -202,10 +203,10 @@ async function main(json: boolean): Promise<unknown> {
       let sources: SourceFolder[];
       let sourceWorkspace: string | undefined;
       if (str(flags.sources)) {
-        sources = JSON.parse(str(flags.sources)!);
+        sources = expandSources(JSON.parse(str(flags.sources)!));
       } else if (str(flags.from)) {
         sourceWorkspace = path.resolve(str(flags.from)!);
-        sources = readWorkspaceFolders(sourceWorkspace);
+        sources = expandSources(readWorkspaceFolders(sourceWorkspace));
       } else {
         throw new Error(help());
       }
@@ -330,18 +331,11 @@ async function main(json: boolean): Promise<unknown> {
     }
     case 'sync-main': {
       let repos: string[];
-      if (str(flags.sources)) repos = (JSON.parse(str(flags.sources)!) as SourceFolder[]).map((s) => s.path);
-      else if (str(flags.from)) repos = readWorkspaceFolders(path.resolve(str(flags.from)!)).map((s) => s.path);
+      if (str(flags.sources)) repos = expandSources(JSON.parse(str(flags.sources)!) as SourceFolder[]).map((s) => s.path);
+      else if (str(flags.from)) repos = expandSources(readWorkspaceFolders(path.resolve(str(flags.from)!))).map((s) => s.path);
       else if (str(flags.repos)) repos = str(flags.repos)!.split(',').map((p) => path.resolve(p.trim()));
-      else {
-        // padrão: os repos que são subpastas da pasta indicada (ou da atual)
-        const root = path.resolve(pos[0] ?? process.cwd());
-        repos = fs
-          .readdirSync(root, { withFileTypes: true })
-          .filter((d) => d.isDirectory() && fs.existsSync(path.join(root, d.name, '.git')))
-          .map((d) => path.join(root, d.name))
-          .sort();
-      }
+      // padrão: os repos que são subpastas da pasta indicada (ou da atual)
+      else repos = childRepos(path.resolve(pos[0] ?? process.cwd()));
       repos = repos.filter((r) => isRepoRoot(r));
       if (!repos.length) throw new Error(t('No git repository found.'));
       const dryRun = !!flags['dry-run'];
