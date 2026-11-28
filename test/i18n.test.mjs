@@ -33,7 +33,7 @@ function usedKeys() {
 function dictionary() {
   const src = fs.readFileSync(path.join(ROOT, 'src', 'core', 'i18n.pt-br.ts'), 'utf8');
   const dict = {};
-  for (const line of src.split('\n')) {
+  for (const line of src.split(/\r?\n/)) {
     const m = line.match(/^ {2}(".*"): (".*"),$/);
     if (m) dict[JSON.parse(m[1])] = JSON.parse(m[2]);
   }
