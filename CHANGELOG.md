@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.0
+
+- New setting `taskspace.language`: choose English or Português (Brasil) for the panel, messages and notifications, independently of VS Code's language.
+- **Update Default Branch of All Repos** now runs right away and shows a summary. The previous dry run + confirmation is still available with `taskspace.syncMain.confirm`.
+
 ## 0.2.0
 
 First public version.

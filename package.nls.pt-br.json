@@ -33,12 +33,16 @@
   "walkthrough.finish.title": "Finalize e limpe",
   "walkthrough.finish.description": "Depois do merge dos PRs, **Finalizar** fecha a janela da task e remove os worktrees e as branches locais. Ele recusa enquanto houver algo pendente, então nada se perde. **Remover** serve para experimentos, e manter as branches é sempre uma opção.\n[Finalizar task](command:taskspace.finishTask)",
   "walkthrough.sync.title": "Mantenha a main atualizada",
-  "walkthrough.sync.description": "As tasks novas saem dos seus checkouts locais. **Atualizar a branch padrão de todos os repos** faz uma simulação antes, depois troca para a branch padrão e dá fast-forward em cada repo, pulando os repos onde o Claude está trabalhando e sem atropelar alteração sem commit.\n[Atualizar todos os repos](command:taskspace.syncMain)",
+  "walkthrough.sync.description": "As tasks novas saem dos seus checkouts locais. **Atualizar a branch padrão de todos os repos** troca para a branch padrão e dá fast-forward em cada repo com um clique, pulando os repos onde o Claude está trabalhando e sem atropelar alteração sem commit que daria conflito. Prefere ver uma simulação antes? Ligue ``taskspace.syncMain.confirm``.\n[Atualizar todos os repos](command:taskspace.syncMain)",
   "config.cloneDependencies": "Copiar as pastas de dependências (veja **Dependency Dirs**) do checkout principal para cada worktree novo. Usa clone copy-on-write quando o disco suporta (APFS, Btrfs, XFS: instantâneo, sem ocupar espaço); senão, cópia normal.",
   "config.dependencyDirs": "Nomes de pastas tratadas como dependências e copiadas para os worktrees (ex.: `vendor`, `node_modules`).",
   "config.personalFiles": "Arquivos pessoais que vão com você para toda task, mesmo sem commit (padrões estilo gitignore). Ficam **fora dos commits da task**. Dica: use o botão 📌 em *Trazer arquivos da main* para adicionar um.",
   "config.tasksRoot": "Pasta onde as tasks são criadas (aceita `~`). Vazio = ao lado da pasta comum dos repos (ex.: `~/code/produto` → `~/code/produto.tasks`).",
   "config.osNotifications": "Mostrar um aviso do sistema quando uma sessão precisar de você e nenhuma janela do VS Code estiver em foco (macOS, Windows e Linux com `notify-send`).",
   "config.ignoredNoise": "Arquivos ignorados pelo git que não aparecem em *Trazer arquivos da main* por serem só ruído (cache, build, logs). Padrões estilo gitignore.",
-  "capabilities.untrusted": "O Taskspace roda comandos git e cria worktrees nos seus repositórios, por isso precisa de um workspace confiável."
+  "capabilities.untrusted": "O Taskspace roda comandos git e cria worktrees nos seus repositórios, por isso precisa de um workspace confiável.",
+  "config.language": "Idioma do painel, das mensagens e dos avisos do Taskspace. Os nomes dos comandos e as descrições das configurações sempre seguem o idioma do VS Code.",
+  "config.language.auto": "Automático",
+  "config.language.auto.description": "Segue o idioma do VS Code.",
+  "config.syncMainConfirm": "Mostrar uma simulação e pedir confirmação antes de **Atualizar a branch padrão de todos os repos**. Desligado, a atualização roda na hora; continua só com fast-forward, sem trocar de branch por cima de alteração sem commit que dê conflito, e pulando repos com o Claude trabalhando."
 }

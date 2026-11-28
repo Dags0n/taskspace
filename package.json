@@ -2,7 +2,7 @@
   "name": "taskspace",
   "displayName": "Taskspace",
   "description": "%description%",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "publisher": "dags0n",
   "license": "MIT",
   "icon": "resources/icon.png",
@@ -423,6 +423,33 @@
           ],
           "markdownDescription": "%config.ignoredNoise%",
           "order": 6
+        },
+        "taskspace.language": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "en",
+            "pt-br"
+          ],
+          "default": "auto",
+          "enumItemLabels": [
+            "%config.language.auto%",
+            "English",
+            "Português (Brasil)"
+          ],
+          "markdownEnumDescriptions": [
+            "%config.language.auto.description%",
+            "",
+            ""
+          ],
+          "markdownDescription": "%config.language%",
+          "order": 0
+        },
+        "taskspace.syncMain.confirm": {
+          "type": "boolean",
+          "default": false,
+          "markdownDescription": "%config.syncMainConfirm%",
+          "order": 7
         }
       }
     }

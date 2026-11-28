@@ -33,12 +33,16 @@
   "walkthrough.finish.title": "Finish and clean up",
   "walkthrough.finish.description": "After the PRs are merged, **Finish** closes the task window and removes the worktrees and local branches. It refuses while something is still pending, so nothing is lost. **Remove** is there for experiments, and keeping the branches is always offered.\n[Finish Task](command:taskspace.finishTask)",
   "walkthrough.sync.title": "Keep main up to date",
-  "walkthrough.sync.description": "New tasks branch from your local checkouts. **Update Default Branch of All Repos** does a dry run first, then checks out the default branch and fast-forwards every repo, skipping repos where Claude is working and never touching uncommitted work that would conflict.\n[Update all repos](command:taskspace.syncMain)",
+  "walkthrough.sync.description": "New tasks branch from your local checkouts. **Update Default Branch of All Repos** checks out the default branch and fast-forwards every repo in one click, skipping repos where Claude is working and never touching uncommitted work that would conflict. Prefer to see a dry run first? Turn on ``taskspace.syncMain.confirm``.\n[Update all repos](command:taskspace.syncMain)",
   "config.cloneDependencies": "Copy dependency folders (see **Dependency Dirs**) from the main checkout into each new worktree. Uses copy-on-write cloning when the disk supports it (APFS, Btrfs, XFS: instant, no extra space); otherwise a regular copy.",
   "config.dependencyDirs": "Folder names treated as dependencies and copied into worktrees (for example `vendor`, `node_modules`).",
   "config.personalFiles": "Personal files that follow you into every task even when uncommitted (gitignore-style patterns). They are kept **out of the task's commits**. Tip: use the 📌 button in *Bring Files from Main* to add one.",
   "config.tasksRoot": "Folder where tasks are created (`~` allowed). Empty = next to the common folder of your repos (e.g. `~/code/product` → `~/code/product.tasks`).",
   "config.osNotifications": "Show a system notification when a session needs you and no VS Code window is focused (macOS, Windows, and Linux with `notify-send`).",
   "config.ignoredNoise": "Git-ignored files hidden from *Bring Files from Main* because they are just noise (caches, builds, logs). Gitignore-style patterns.",
-  "capabilities.untrusted": "Taskspace runs git commands and creates worktrees in your repositories, so it needs a trusted workspace."
+  "capabilities.untrusted": "Taskspace runs git commands and creates worktrees in your repositories, so it needs a trusted workspace.",
+  "config.language": "Language of Taskspace's panel, messages and notifications. Command names and setting descriptions always follow VS Code's display language.",
+  "config.language.auto": "Automatic",
+  "config.language.auto.description": "Follow VS Code's display language.",
+  "config.syncMainConfirm": "Show a dry run and ask before **Update Default Branch of All Repos**. When off, the update runs right away; it still only fast-forwards, never switches branches over conflicting uncommitted changes, and skips repos where Claude is working."
 }

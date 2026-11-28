@@ -7,7 +7,7 @@ import * as vscode from 'vscode';
 import { BringReport, LocalItem, kindLabel } from './core/bring';
 import { ghPath } from './core/github';
 import { HooksStatus, deployHook, hooksStatus, installHooks, uninstallHooks } from './core/hooks';
-import { setLanguage, t } from './core/i18n';
+import { language, setLanguage, t } from './core/i18n';
 import { WindowInfo, claimNotices, listWindows, registerWindow, sendRequest, takeRequests, unregisterWindow } from './core/ipc';
 import { RepoSyncResult, formatSyncReport } from './core/mainsync';
 import { NOTICES_DIR, REQUESTS_DIR, SESSIONS_DIR, TASKSPACE_HOME, TASKS_INDEX_DIR, WINDOWS_DIR, isInside, realpathSafe } from './core/paths';
@@ -65,7 +65,13 @@ function gitAsync(cwd: string, args: string[]): Promise<string> {
 }
 
 function cliEnv(): NodeJS.ProcessEnv {
-  return { ...process.env, ELECTRON_RUN_AS_NODE: '1', TASKSPACE_LANG: vscode.env.language };
+  return { ...process.env, ELECTRON_RUN_AS_NODE: '1', TASKSPACE_LANG: language() };
+}
+
+/** Idioma da interface: o escolhido em taskspace.language, ou o do VS Code ("auto"). */
+function applyLanguage(): void {
+  const pref = vscode.workspace.getConfiguration('taskspace').get<string>('language', 'auto');
+  setLanguage(pref === 'auto' ? vscode.env.language : pref);
 }
 
 /**
@@ -537,6 +543,7 @@ async function syncMainCmd(): Promise<void> {
     void vscode.window.showWarningMessage(t('Open the folders with your repositories first.'));
     return;
   }
+  if (!vscode.workspace.getConfiguration('taskspace').get<boolean>('syncMain.confirm', false)) return syncMainNow(sources);
   let dry: RepoSyncResult[];
   try {
     dry = await vscode.window.withProgress(
@@ -599,6 +606,43 @@ async function syncMainCmd(): Promise<void> {
   } catch (e: any) {
     void vscode.window.showErrorMessage(`Taskspace: ${e.message}`);
   }
+}
+
+/**
+ * Atualiza direto, sem simulação nem confirmação. As travas são as mesmas da atualização confirmada:
+ * só fast-forward, não troca de branch por cima de alteração sem commit que daria conflito, e pula
+ * repos com o Claude trabalhando.
+ */
+async function syncMainNow(sources: SourceFolder[]): Promise<void> {
+  let res: RepoSyncResult[];
+  try {
+    res = await vscode.window.withProgress(
+      { location: vscode.ProgressLocation.Notification, title: t('Taskspace: updating the default branch') },
+      (progress) => runCli(['sync-main', '--sources', JSON.stringify(sources)], (line) => progress.report({ message: line })),
+    );
+  } catch (e: any) {
+    void vscode.window.showErrorMessage(`Taskspace: ${e.message}`);
+    return;
+  }
+  const rep = formatSyncReport(res, false);
+  output.appendLine(`\n=== ${t('Update')} (${new Date().toLocaleTimeString()}) ===\n${rep.text}`);
+  const ok = res.filter((r) => r.status === 'ok');
+  const changed = ok.filter((r) => (r.newCommits ?? 0) > 0 || r.from);
+  const skipped = res.filter((r) => r.status === 'skipped');
+  const parts = [
+    changed.length ? t('{0} updated', changed.length) : '',
+    ok.length > changed.length ? t('{0} already up to date', ok.length - changed.length) : '',
+    skipped.length ? t('{0} skipped (Claude working)', skipped.length) : '',
+    rep.problems ? t('{0} with problems', rep.problems) : '',
+  ].filter(Boolean);
+  const carried = ok.filter((r) => r.carried);
+  const note = carried.length
+    ? ` ${t('Uncommitted changes moved to the default branch: {0}.', carried.map((r) => `${r.id} (${r.from})`).join(', '))}`
+    : '';
+  const DETAILS = t('Show details');
+  const show = rep.problems || carried.length ? vscode.window.showWarningMessage : vscode.window.showInformationMessage;
+  const p = await show(`Taskspace: ${parts.join(' · ')}.${note}`, DETAILS);
+  if (p) output.show(true);
 }
 
 // ---------- trazer arquivos do working tree da main ----------
@@ -1085,7 +1129,7 @@ async function installHooksCmd(refresh: () => void): Promise<void> {
 
 export function activate(ctx: vscode.ExtensionContext): void {
   extCtx = ctx;
-  setLanguage(vscode.env.language);
+  applyLanguage();
   cliPath = path.join(ctx.extensionPath, 'dist', 'cli.js');
   hookSrc = path.join(ctx.extensionPath, 'dist', 'hook.js');
   walkthroughId = `${ctx.extension.id}#taskspace.gettingStarted`;
@@ -1213,7 +1257,11 @@ export function activate(ctx: vscode.ExtensionContext): void {
       }
     }),
     vscode.workspace.onDidChangeWorkspaceFolders(() => register()),
-    vscode.workspace.onDidChangeConfiguration((e) => e.affectsConfiguration('taskspace') && refresh()),
+    vscode.workspace.onDidChangeConfiguration((e) => {
+      if (!e.affectsConfiguration('taskspace')) return;
+      if (e.affectsConfiguration('taskspace.language')) applyLanguage();
+      refresh();
+    }),
     vscode.commands.registerCommand('taskspace.refresh', refresh),
     vscode.commands.registerCommand('taskspace.newTask', newTask),
     vscode.commands.registerCommand('taskspace.gettingStarted', openWalkthrough),
