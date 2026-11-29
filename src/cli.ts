@@ -7,7 +7,7 @@ import { sendNotice, windowForWorkspace } from './core/ipc';
 import { formatSyncReport, syncMain } from './core/mainsync';
 import { isInside, pidAlive, realpathSafe } from './core/paths';
 import { finishTask, openPrs, prStatus, taskDiff } from './core/review';
-import { STATE_ICON, SessionState, isRelevant, listSessions, needsLabel, sessionLabel, stateLabel, timeAgo } from './core/sessions';
+import { STATE_ICON, SessionState, isRelevant, listSessions, needsLabel, sessionLabel, sessionStateLabel, timeAgo } from './core/sessions';
 import { SyncReport } from './core/sync';
 import {
   SourceFolder,
@@ -136,7 +136,7 @@ function renderStatus(all: boolean): string {
   const line = (s: SessionState) => {
     const what = needsLabel(s.needs) ?? sessionLabel(s);
     const where = s.cwd ? path.basename(s.cwd) : '?';
-    return `  ${STATE_ICON[s.state]} ${stateLabel(s.state).padEnd(19)} ${timeAgo(s.updatedAt, now).padStart(5)}  ${where.padEnd(22)} ${what}  [${s.sessionId.slice(0, 8)}]`;
+    return `  ${STATE_ICON[s.state]} ${sessionStateLabel(s).padEnd(19)} ${timeAgo(s.updatedAt, now).padStart(5)}  ${where.padEnd(22)} ${what}  [${s.sessionId.slice(0, 8)}]`;
   };
   const out: string[] = [];
   for (const task of listTasks()) {
@@ -182,11 +182,13 @@ function busyRepos(repos: string[]): Map<string, string> {
     const cwd = realpathSafe(s.cwd);
     for (const r of repos) {
       if (!isInside(cwd, realpathSafe(r))) continue;
+      const id = s.sessionId.slice(0, 8);
+      // o tempo sem eventos ajuda a ver quando é uma sessão presa
       skip.set(
         r,
         s.state === 'working'
-          ? t('Claude is working in this repo right now (session {0}; use --include-busy to include it)', s.sessionId.slice(0, 8))
-          : t('Claude is waiting for you in this repo (session {0}; use --include-busy to include it)', s.sessionId.slice(0, 8)),
+          ? t('Claude is working in this repo (session {0}, last activity {1} ago)', id, timeAgo(s.updatedAt))
+          : t('Claude is waiting for you in this repo (session {0}, for {1})', id, timeAgo(s.updatedAt)),
       );
     }
   }
@@ -348,6 +350,9 @@ async function main(json: boolean): Promise<unknown> {
       if (!json) {
         const rep = formatSyncReport(results, dryRun, !!process.stdout.isTTY);
         console.log(rep.text);
+        if (results.some((r) => r.status === 'skipped')) {
+          console.log(`\n${t('To update the skipped repos anyway, run again with --include-busy (best when the session is stuck).')}`);
+        }
         if (rep.problems) process.exitCode = 1;
       }
       return results;

@@ -26,6 +26,11 @@ export interface SessionState {
   lastEvent?: string;
   /** pid do processo do Claude: se morreu, a sessão acabou mesmo sem SessionEnd */
   pid?: number;
+  /**
+   * Só em memória (listSessions): o turno acabou sem o Claude avisar, e o estado foi deduzido.
+   * interrupted: o transcript termina com a interrupção do usuário; stale: "trabalhando" sem eventos há muito tempo.
+   */
+  inferred?: 'interrupted' | 'stale';
 }
 
 export const STATE_ICON: Record<SessionStateName, string> = {
@@ -71,6 +76,22 @@ export function stateHint(state: SessionStateName): string {
     default:
       return t('The session was closed.');
   }
+}
+
+/** Rótulo de uma sessão: como stateLabel, mas diz quando o estado foi deduzido. */
+export function sessionStateLabel(s: SessionState): string {
+  if (s.inferred === 'interrupted') return t('interrupted');
+  if (s.inferred === 'stale') return t('no activity');
+  return stateLabel(s.state);
+}
+
+/** Tooltip de uma sessão: como stateHint, mas explica um estado deduzido. */
+export function sessionHint(s: SessionState, now = Date.now()): string {
+  if (s.inferred === 'interrupted') return t('You interrupted the last turn. Claude is waiting for your next prompt.');
+  if (s.inferred === 'stale') {
+    return t('No activity for {0}: the turn probably ended without notice. If Claude is still working, this updates on its next step.', timeAgo(s.updatedAt, now));
+  }
+  return stateHint(s.state);
 }
 
 /** Ferramentas que bloqueiam esperando o usuário (pergunta, aprovação de plano). */
@@ -175,15 +196,93 @@ export function sessionFile(id: string): string {
 /** Sessões sem nenhum evento há mais que isso são apagadas. */
 const PRUNE_AFTER = 7 * 24 * 60 * 60 * 1000;
 
+/** Até aqui sem eventos, "trabalhando" é confiável; depois disso vale conferir o transcript. */
+const CHECK_TRANSCRIPT_AFTER = 20 * 1000;
+/** "Trabalhando" sem nenhum evento por mais que isso: o turno quase certamente acabou sem aviso. */
+const STALE_WORKING_AFTER = 30 * 60 * 1000;
+const TAIL_BYTES = 256 * 1024;
+const INTERRUPT_MARK = '[Request interrupted by user';
+
+const tailCache = new Map<string, { size: number; mtimeMs: number; interrupted: boolean }>();
+
+function messageText(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content.map((c) => (c?.type === 'text' && typeof c.text === 'string' ? c.text : '')).join('\n');
+}
+
+/**
+ * true se a última mensagem do transcript é a interrupção do usuário (Esc). O Claude Code não dispara
+ * Stop quando o usuário interrompe: sem isso, a sessão ficaria "trabalhando" até o próximo prompt.
+ * Lê só o fim do arquivo e guarda o resultado enquanto o arquivo não muda.
+ */
+export function endsWithInterrupt(transcript: string | undefined): boolean {
+  if (!transcript) return false;
+  let st: fs.Stats;
+  try {
+    st = fs.statSync(transcript);
+  } catch {
+    return false;
+  }
+  const hit = tailCache.get(transcript);
+  if (hit && hit.size === st.size && hit.mtimeMs === st.mtimeMs) return hit.interrupted;
+  let interrupted = false;
+  try {
+    const len = Math.min(st.size, TAIL_BYTES);
+    const buf = Buffer.alloc(len);
+    const fd = fs.openSync(transcript, 'r');
+    try {
+      fs.readSync(fd, buf, 0, len, st.size - len);
+    } finally {
+      fs.closeSync(fd);
+    }
+    const lines = buf.toString('utf8').split('\n');
+    if (len < st.size) lines.shift(); // começa no meio de uma linha
+    for (let i = lines.length - 1; i >= 0; i--) {
+      let e: any;
+      try {
+        e = JSON.parse(lines[i]);
+      } catch {
+        continue;
+      }
+      // só mensagens da conversa principal contam (anexos, snapshots, subagentes e metadados não)
+      if ((e?.type !== 'user' && e?.type !== 'assistant') || e.isSidechain || e.isMeta) continue;
+      interrupted = e.type === 'user' && messageText(e.message?.content).includes(INTERRUPT_MARK);
+      break;
+    }
+  } catch {
+    /* ilegível agora: fica como está */
+  }
+  tailCache.set(transcript, { size: st.size, mtimeMs: st.mtimeMs, interrupted });
+  return interrupted;
+}
+
+/** Corrige em memória um "trabalhando"/"precisa de você" de um turno que acabou sem o Claude avisar. */
+function inferState(s: SessionState, now: number): void {
+  if (s.state !== 'working' && s.state !== 'needs_input') return;
+  const quiet = now - s.updatedAt;
+  if (quiet > CHECK_TRANSCRIPT_AFTER && endsWithInterrupt(s.transcriptPath)) {
+    s.state = 'idle';
+    s.inferred = 'interrupted';
+    s.needs = undefined;
+  } else if (s.state === 'working' && quiet > STALE_WORKING_AFTER) {
+    // esperar você (permissão, pergunta) por horas é normal; trabalhar sem nenhum evento por 30 min, não
+    s.state = 'idle';
+    s.inferred = 'stale';
+  }
+}
+
 /** Ordem de atenção: o que precisa de você primeiro. */
 export const STATE_PRIORITY: SessionStateName[] = ['needs_input', 'error', 'done', 'working', 'idle', 'ended'];
 
 /**
  * Lê todas as sessões. Uma sessão cujo processo do Claude morreu aparece como encerrada
- * (só em memória), cobrindo janelas fechadas à força ou crashes sem SessionEnd.
+ * (só em memória), cobrindo janelas fechadas à força ou crashes sem SessionEnd. Um turno
+ * interrompido ou parado há muito tempo deixa de aparecer como "trabalhando" (inferState).
  */
 export function listSessions(): SessionState[] {
   if (!fs.existsSync(SESSIONS_DIR)) return [];
+  const now = Date.now();
   const res: SessionState[] = [];
   for (const f of fs.readdirSync(SESSIONS_DIR)) {
     if (!f.endsWith('.json')) continue;
@@ -191,7 +290,7 @@ export function listSessions(): SessionState[] {
     const s = readJson<SessionState>(file);
     if (!s?.sessionId) continue;
     // sem isso a pasta cresce para sempre e cada atualização lê milhares de arquivos
-    if (Date.now() - s.updatedAt > PRUNE_AFTER) {
+    if (now - s.updatedAt > PRUNE_AFTER) {
       fs.rmSync(file, { force: true });
       continue;
     }
@@ -199,6 +298,7 @@ export function listSessions(): SessionState[] {
       s.state = 'ended';
       s.endReason ??= 'process-exited';
     }
+    inferState(s, now);
     res.push(s);
   }
   return res.sort(

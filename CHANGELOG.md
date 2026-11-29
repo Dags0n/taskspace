@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.1
+
+- A session you interrupted (Esc) no longer stays "working" forever: Claude Code sends no event on an interrupt, so Taskspace now reads the end of the session transcript and shows it as **interrupted**. A session marked "working" with no activity for 30 minutes shows as **no activity**. Neither one blocks **Update Default Branch of All Repos** anymore.
+- When repos are skipped because Claude is in the middle of a turn, the summary says how long each session has been quiet and offers **Update skipped…**, which asks for confirmation and updates them anyway (the other safety checks still apply).
+
 ## 0.5.0
 
 - Works with a parent folder: open the folder that contains your repos (not a repo itself) and Taskspace uses the repos in its subfolders, both for new tasks and for **Update Default Branch of All Repos**. Tasks go next to that folder (`<folder>.tasks`).

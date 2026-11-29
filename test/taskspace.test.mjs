@@ -367,6 +367,47 @@ test('sync-main: skips repos where Claude is working', (t) => {
   assert.equal(res2.status, 'ok');
 });
 
+test('session status: an interrupted or long-silent turn stops counting as working', (t) => {
+  const s = sandbox();
+  t.after(s.cleanup);
+  const msg = (type, content, extra = {}) => JSON.stringify({ type, message: { role: type, content }, ...extra });
+  const toolUse = msg('assistant', [{ type: 'tool_use', name: 'Bash', input: {} }]);
+  // o Claude Code não dispara Stop quando o usuário interrompe: só o transcript mostra
+  const cases = {
+    interrupted: ['working', 2, [toolUse, msg('user', '[Request interrupted by user]')]],
+    'interrupted-tool': ['needs_input', 2, [toolUse, msg('user', [{ type: 'text', text: '[Request interrupted by user for tool use]' }]), JSON.stringify({ type: 'file-history-snapshot' })]],
+    'interrupted-now': ['working', 0, [toolUse, msg('user', '[Request interrupted by user]')]],
+    working: ['working', 2, [msg('user', '[Request interrupted by user]'), msg('user', 'next prompt'), toolUse, msg('assistant', 'sub', { isSidechain: true })]],
+    stale: ['working', 45, [toolUse]],
+    waiting: ['needs_input', 120, [toolUse]],
+  };
+  const repos = {};
+  for (const [name, [state, minutesAgo, lines]] of Object.entries(cases)) {
+    repos[name] = s.repo(name);
+    const transcriptPath = path.join(s.R, `${name}.jsonl`);
+    fs.writeFileSync(transcriptPath, lines.join('\n') + '\n');
+    s.write(
+      path.join(s.env.TASKSPACE_HOME, 'sessions', `${name}.json`),
+      JSON.stringify({ sessionId: name, state, cwd: repos[name], transcriptPath, updatedAt: Date.now() - minutesAgo * 60_000 }),
+    );
+  }
+  const by = Object.fromEntries(s.cliJson('sync-main', '--repos', Object.values(repos).join(','), '--dry-run').map((r) => [r.id, r]));
+  assert.equal(by.interrupted.status, 'ok');
+  assert.equal(by['interrupted-tool'].status, 'ok');
+  assert.equal(by['interrupted-now'].status, 'skipped', 'right after an event the state is trusted');
+  assert.equal(by.working.status, 'skipped');
+  assert.match(by.working.message, /working in this repo \(session working, last activity 2min ago\)/);
+  assert.equal(by.stale.status, 'ok', '30+ min of "working" without any event is a stuck state');
+  assert.equal(by.waiting.status, 'skipped', 'waiting for a permission for hours is normal');
+  assert.match(by.waiting.message, /waiting for you in this repo \(session waiting, for 2h\)/);
+
+  const status = s.cli('status');
+  assert.match(status, /⚪ interrupted .*\[interrup/);
+  assert.match(status, /⚪ no activity .*\[stale\]/);
+  assert.match(status, /🟡 needs you .*\[waiting\]/);
+  assert.match(s.cli('sync-main', '--repos', repos.working, '--dry-run'), /run again with --include-busy/);
+});
+
 test('hooks: install, status and uninstall keep the user settings', (t) => {
   const s = sandbox();
   t.after(s.cleanup);

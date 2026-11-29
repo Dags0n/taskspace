@@ -16,7 +16,7 @@ Cada task é uma cópia isolada do seu workspace: os repos que ela altera ganham
 - **Bloqueio de edição.** O Claude não consegue editar repos de contexto, o checkout principal de um repo editável nem os arquivos compartilhados da pasta pai, e recebe o caminho certo no worktree.
 - **Trazer arquivos da main.** Precisa de algo não commitado do checkout principal? Escolha os arquivos: o Taskspace aplica só a sua alteração (com merge de 3 vias se a main andou) ou copia não rastreados e ignorados.
 - **Revisar e entregar.** Veja o que a task mudou no editor de alterações do VS Code, abra um PR por repo com os PRs ligados entre si, e **Finalize** a task depois do merge para limpar worktrees e branches. Nada com trabalho pendente é apagado sem uma escolha explícita.
-- **Main sempre atualizada.** Um clique troca para a branch padrão e dá fast-forward em todos os repos de uma vez (ligue `taskspace.syncMain.confirm` para ver uma simulação antes). Repos com o Claude trabalhando, ou onde uma alteração sem commit entraria em conflito, são pulados.
+- **Main sempre atualizada.** Um clique troca para a branch padrão e dá fast-forward em todos os repos de uma vez (ligue `taskspace.syncMain.confirm` para ver uma simulação antes). Repos com o Claude no meio de um turno, ou onde uma alteração sem commit entraria em conflito, são pulados; o resumo mostra há quanto tempo cada sessão está sem atividade e oferece **Atualizar pulados…** para uma sessão travada.
 
 ## Requisitos
 

@@ -21,7 +21,9 @@ import {
   isRelevant,
   listSessions,
   needsLabel,
+  sessionHint,
   sessionLabel,
+  sessionStateLabel,
   stateHint,
   stateLabel,
   timeAgo,
@@ -371,9 +373,9 @@ class TasksProvider implements vscode.TreeDataProvider<Node> {
 
   private sessionItem(s: SessionState): vscode.TreeItem {
     const item = new vscode.TreeItem(`${STATE_ICON[s.state]} ${sessionLabel(s)}`, vscode.TreeItemCollapsibleState.None);
-    item.description = `${needsLabel(s.needs) ?? stateLabel(s.state)} · ${timeAgo(s.updatedAt)}`;
+    item.description = `${needsLabel(s.needs) ?? sessionStateLabel(s)} · ${timeAgo(s.updatedAt)}`;
     const md = new vscode.MarkdownString();
-    md.appendMarkdown(`**${stateLabel(s.state)}**${s.needs ? ` — ${needsLabel(s.needs)}` : ''}\n\n${stateHint(s.state)}\n\n`);
+    md.appendMarkdown(`**${sessionStateLabel(s)}**${s.needs ? ` — ${needsLabel(s.needs)}` : ''}\n\n${sessionHint(s)}\n\n`);
     if (s.lastPrompt) md.appendMarkdown(`${t('**Last prompt:**')} ${s.lastPrompt}\n\n`);
     if (s.lastMessage) md.appendMarkdown(`${t('**Claude:**')} ${s.lastMessage}\n\n`);
     if (s.cwd) md.appendMarkdown(`\`${s.cwd}\`\n\n`);
@@ -585,11 +587,15 @@ async function syncMainCmd(): Promise<void> {
     .join('\n');
   const UPDATE = t('Update {0} repo(s)', changes.length);
   const DETAILS = t('Show details');
+  const WITH_SKIPPED = changes.length ? t('Update {0} + skipped…', changes.length) : t('Update skipped…');
   const pick = await vscode.window.showWarningMessage(
     changes.length ? t('Update the default branch of {0} repo(s)?', changes.length) : t('Nothing to update'),
     { modal: true, detail },
-    ...(changes.length ? [UPDATE, DETAILS] : [DETAILS]),
+    ...(changes.length ? [UPDATE] : []),
+    ...(skipped.length ? [WITH_SKIPPED] : []),
+    DETAILS,
   );
+  if (pick === WITH_SKIPPED) return offerSkipped(sources, skipped, changes);
   if (pick === DETAILS) output.show(true);
   if (pick !== UPDATE) return;
 
@@ -614,16 +620,43 @@ async function syncMainCmd(): Promise<void> {
 }
 
 /**
+ * Repos pulados porque o Claude parece estar no meio de um turno neles: confirma o risco e atualiza
+ * mesmo assim (as outras travas continuam valendo). `also`: repos sem risco a atualizar na mesma leva.
+ */
+async function offerSkipped(sources: SourceFolder[], skipped: RepoSyncResult[], also: RepoSyncResult[] = []): Promise<void> {
+  const ANYWAY = t('Update anyway');
+  const pick = await vscode.window.showWarningMessage(
+    t('Update {0} repo(s) where Claude seems to be in the middle of a turn?', skipped.length),
+    {
+      modal: true,
+      detail: [
+        ...skipped.map((r) => `⏸ ${r.id}: ${r.message}`),
+        '',
+        t('If Claude is really working there, switching the branch or changing files under it can make it continue on the wrong branch. Use this when the session is stuck (no activity for a long time) or you know it is idle.'),
+      ].join('\n'),
+    },
+    ANYWAY,
+  );
+  if (pick !== ANYWAY) return;
+  const picked = [...skipped, ...also];
+  const targets = sources.filter((s) => picked.some((r) => realpathSafe(r.path) === realpathSafe(s.path)));
+  return syncMainNow(targets, true);
+}
+
+/**
  * Atualiza direto, sem simulação nem confirmação. As travas são as mesmas da atualização confirmada:
  * só fast-forward, não troca de branch por cima de alteração sem commit que daria conflito, e pula
- * repos com o Claude trabalhando.
+ * repos com o Claude no meio de um turno (a não ser com includeBusy, que o resumo oferece).
  */
-async function syncMainNow(sources: SourceFolder[]): Promise<void> {
+async function syncMainNow(sources: SourceFolder[], includeBusy = false): Promise<void> {
   let res: RepoSyncResult[];
   try {
     res = await vscode.window.withProgress(
       { location: vscode.ProgressLocation.Notification, title: t('Taskspace: updating the default branch') },
-      (progress) => runCli(['sync-main', '--sources', JSON.stringify(sources)], (line) => progress.report({ message: line })),
+      (progress) =>
+        runCli(['sync-main', '--sources', JSON.stringify(sources), ...(includeBusy ? ['--include-busy'] : [])], (line) =>
+          progress.report({ message: line }),
+        ),
     );
   } catch (e: any) {
     void vscode.window.showErrorMessage(`Taskspace: ${e.message}`);
@@ -645,8 +678,10 @@ async function syncMainNow(sources: SourceFolder[]): Promise<void> {
     ? ` ${t('Uncommitted changes moved to the default branch: {0}.', carried.map((r) => `${r.id} (${r.from})`).join(', '))}`
     : '';
   const DETAILS = t('Show details');
-  const show = rep.problems || carried.length ? vscode.window.showWarningMessage : vscode.window.showInformationMessage;
-  const p = await show(`Taskspace: ${parts.join(' · ')}.${note}`, DETAILS);
+  const SKIPPED = t('Update skipped…');
+  const show = rep.problems || carried.length || skipped.length ? vscode.window.showWarningMessage : vscode.window.showInformationMessage;
+  const p = await show(`Taskspace: ${parts.join(' · ')}.${note}`, ...(skipped.length ? [SKIPPED] : []), DETAILS);
+  if (p === SKIPPED) return offerSkipped(sources, skipped);
   if (p) output.show(true);
 }
 

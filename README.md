@@ -20,7 +20,7 @@ Working with an agent on one task at a time is slow; working on several at once 
 - **Edit guard.** Claude is blocked from editing context repos, the main checkout of an editable repo or the shared files of the parent folder, and told which worktree path to use instead.
 - **Bring files from main.** Need uncommitted work from your main checkout? Pick the files; Taskspace applies just your local diff (with a 3-way merge if main moved on) or copies untracked and ignored files.
 - **Review and ship.** Review a task's changes in VS Code's changes editor, open one PR per repo with the PRs linked to each other, and **Finish** the task after the merge to clean up worktrees and branches. Nothing with pending work is ever deleted without an explicit choice.
-- **Keep main up to date.** One click checks out the default branch and fast-forwards all repos at once (turn on `taskspace.syncMain.confirm` to see a dry run first). Repos where Claude is working, or where uncommitted work would conflict, are skipped.
+- **Keep main up to date.** One click checks out the default branch and fast-forwards all repos at once (turn on `taskspace.syncMain.confirm` to see a dry run first). Repos where Claude is in the middle of a turn, or where uncommitted work would conflict, are skipped; the summary shows how long each session has been quiet and offers **Update skipped…** for a session that is stuck.
 
 ## Requirements
 
