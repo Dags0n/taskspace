@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.2
+
+- **Update Default Branch of All Repos** also skips the repos of a parent folder while Claude is working in that folder itself (it may be changing any of them). Sessions in your home folder do not count.
+- A session shown as **no activity** (30 min without events) is skipped by the update again: a single long command can also go that long without events. Use **Update skipped…** when it is really stuck. A session the panel no longer shows (24h without events) does not block anything.
+- With several sessions in a repo, the skip reason names the most relevant one (live before quiet, in the repo before in its parent folder), so a stuck session never hides a live one.
+- **Update skipped…** releases only the sessions you saw in the warning: the other repos keep every check, and a session that starts working in the meantime still blocks.
+- An idle notification after you interrupt Claude no longer brings the session back to "working" for a few seconds.
+- Parent folder: `@` imports in its `CLAUDE.md` keep working inside tasks (also with spaces in the path), `.claude/CLAUDE.md` comes along too and is kept up to date, a repo opened directly and through its parent keeps the parent, two repos with the same name get distinct names (in tasks and in the update summary), and a link to a repo is not synced twice.
+- Your home folder is never treated as a parent folder (also for tasks created by 0.5.0/0.5.1), so tasks never block Claude from writing its own plans and memory.
+
 ## 0.5.1
 
 - A session you interrupted (Esc) no longer stays "working" forever: Claude Code sends no event on an interrupt, so Taskspace now reads the end of the session transcript and shows it as **interrupted**. A session marked "working" with no activity for 30 minutes shows as **no activity**. Neither one blocks **Update Default Branch of All Repos** anymore.

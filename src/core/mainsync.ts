@@ -13,8 +13,10 @@ export interface SyncMainOptions {
   /** só faz fetch e diz o que aconteceria */
   dryRun?: boolean;
   concurrency?: number;
-  /** repos a pular, com o motivo (ex.: Claude trabalhando nele agora) */
-  skip?: Map<string, string>;
+  /** repos a pular, com o motivo (ex.: Claude trabalhando nele agora) e a sessão responsável */
+  skip?: Map<string, { reason: string; session?: string }>;
+  /** nome de cada repo no relatório (por caminho); padrão: o nome da pasta */
+  ids?: Map<string, string>;
   onResult?: (r: RepoSyncResult) => void;
 }
 
@@ -33,6 +35,8 @@ export interface RepoSyncResult {
   localAhead?: number;
   /** saída do git quando algo falha */
   detail?: string;
+  /** sessão do Claude que fez o repo ser pulado (para liberar só ela, se você confirmar) */
+  busySession?: string;
 }
 
 // Sem isso, um remote https sem credencial fica parado esperando usuário/senha.
@@ -81,7 +85,7 @@ async function defaultBranchOf(repo: string): Promise<string> {
 }
 
 async function syncOne(repo: string, opts: SyncMainOptions): Promise<RepoSyncResult> {
-  const id = path.basename(repo);
+  const id = opts.ids?.get(repo) ?? path.basename(repo);
   const branch = opts.branch ?? (await defaultBranchOf(repo));
   const base = { id, path: repo, branch };
   const fail = (message: string, detail?: string): RepoSyncResult => ({
@@ -91,8 +95,8 @@ async function syncOne(repo: string, opts: SyncMainOptions): Promise<RepoSyncRes
     detail: detail ? cleanDetail(detail) : undefined,
   });
 
-  const skipReason = opts.skip?.get(repo);
-  if (skipReason) return { ...base, status: 'skipped', message: t('skipped: {0}', skipReason) };
+  const busy = opts.skip?.get(repo);
+  if (busy) return { ...base, status: 'skipped', message: t('skipped: {0}', busy.reason), busySession: busy.session };
 
   const current = await out(repo, ['branch', '--show-current']);
   if (!current) return fail(t('skipped: detached HEAD, no current branch'));
@@ -182,7 +186,7 @@ export async function syncMain(repos: string[], opts: SyncMainOptions = {}): Pro
       try {
         results[i] = await syncOne(repos[i], opts);
       } catch (e: any) {
-        results[i] = { id: path.basename(repos[i]), path: repos[i], branch: opts.branch ?? '?', status: 'problem', message: String(e?.message ?? e) };
+        results[i] = { id: opts.ids?.get(repos[i]) ?? path.basename(repos[i]), path: repos[i], branch: opts.branch ?? '?', status: 'problem', message: String(e?.message ?? e) };
       }
       opts.onResult?.(results[i]);
     }

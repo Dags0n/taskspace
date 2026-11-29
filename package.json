@@ -2,7 +2,7 @@
   "name": "taskspace",
   "displayName": "Taskspace",
   "description": "%description%",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "publisher": "dags0n",
   "license": "MIT",
   "icon": "resources/icon.png",

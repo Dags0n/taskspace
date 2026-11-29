@@ -5,6 +5,7 @@
  * Nunca falha com código != 0: um erro aqui não pode atrapalhar o Claude.
  */
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import { DEBUG_FLAG, HOOK_LOG, isInside, readJson, realpathSafe, writeJsonAtomic } from './core/paths';
 import { SessionState, WAITING_TOOLS, applyEvent, sessionFile } from './core/sessions';
@@ -66,9 +67,11 @@ function guard(input: any, task: Task | undefined): string | undefined {
     );
   }
   // Arquivos soltos da pasta pai dos repos: compartilhados por todas as tasks e sem git, não há como isolar.
+  // A pasta do próprio Claude (planos, memória) fica sempre liberada.
   const dir = realpathSafe(task.dir);
+  const claudeHome = realpathSafe(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'));
   for (const parent of taskParents(task)) {
-    if (!isInside(abs, realpathSafe(parent)) || isInside(abs, dir)) continue;
+    if (!isInside(abs, realpathSafe(parent)) || isInside(abs, dir) || isInside(abs, claudeHome)) continue;
     return deny(
       `"${parent}" is the shared folder the repos of task "${task.id}" live in. Its files are shared by every task and are not versioned, so do not modify them from this task: tell the user what to change there instead.`,
     );

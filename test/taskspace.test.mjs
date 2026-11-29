@@ -318,11 +318,19 @@ test('parent folder: a folder that is not a repo stands for the repos inside it'
   const parent = path.dirname(api);
   s.write(path.join(parent, 'notes.md'), 'loose file\n');
   s.write(path.join(parent, 'compose.yml'), 'services: {}\n');
-  s.write(path.join(parent, 'CLAUDE.md'), '# Produto\n\nRun docker compose up from here.\n');
+  s.write(
+    path.join(parent, 'CLAUDE.md'),
+    '# Produto\n\nRun docker compose up from here.\nSee @docs/arch.md, `@docs/arch.md` and @someone.\nAlso @my\\ docs/a.md here.\n' +
+      '~~~\n```js\n@docs/arch.md\n~~~\nAfter the block: @docs/arch.md\n',
+  );
+  s.write(path.join(parent, 'docs', 'arch.md'), 'architecture\n');
+  s.write(path.join(parent, 'my docs', 'a.md'), 'spaced\n');
+  s.write(path.join(parent, '.claude', 'CLAUDE.md'), 'Team rule from .claude.\n');
   fs.mkdirSync(path.join(parent, 'plain')); // pasta comum, não é repo
   fs.mkdirSync(path.join(parent, '.hidden', '.git'), { recursive: true });
-  // o repo aberto direto e também dentro da pasta pai aparece uma vez só
-  const folders = JSON.stringify([{ id: 'proj', path: parent }, { id: 'web', path: web }]);
+  fs.symlinkSync(api, path.join(parent, '_api-link'), 'junction'); // o mesmo repo por outro nome, que vem antes na ordem
+  // o repo aberto direto (antes da pasta pai) e também dentro dela aparece uma vez só, e lembra da pasta pai
+  const folders = JSON.stringify([{ id: 'web', path: web }, { id: 'proj', path: parent }]);
 
   // HOME dentro do sandbox: a pasta padrão das tasks (ao lado da pasta pai) fica nele
   const task = s.cliJsonEnv(
@@ -336,14 +344,27 @@ test('parent folder: a folder that is not a repo stands for the repos inside it'
   // as instruções e os arquivos soltos da pasta pai chegam ao Claude da task
   const md = () => fs.readFileSync(path.join(task.dir, 'CLAUDE.md'), 'utf8');
   assert.match(md(), /Run docker compose up from here\./);
+  assert.match(md(), /Team rule from \.claude\./);
+  // imports relativos apontam de volta para a pasta pai (com /, espaços escapados), fora de código
+  const posix = parent.split(path.sep).join('/').replace(/ /g, '\\ ');
+  assert.ok(md().includes(`See @${posix}/docs/arch.md, \`@docs/arch.md\` and @someone.`), md());
+  assert.ok(md().includes(`Also @${posix}/my\\ docs/a.md here.`));
+  assert.ok(md().includes('~~~\n```js\n@docs/arch.md\n~~~\n'), 'a ``` line inside a ~~~ block does not close it');
+  assert.ok(md().includes(`After the block: @${posix}/docs/arch.md`));
   assert.ok(md().includes(`Shared folder \`${parent}\``));
-  assert.match(md(), /Other files there: `compose\.yml`, `notes\.md`, `plain\/`\n/, 'repos and hidden files are not listed');
+  assert.match(md(), /Other files there: `compose\.yml`, `docs\/`, `my docs\/`, `notes\.md`, `plain\/`\n/, 'repos, links to repos and hidden files are not listed');
   // e são só leitura para ele
   const wt = path.join(task.dir, 'api');
   const pre = (file) => s.hook({ hook_event_name: 'PreToolUse', session_id: 'p', cwd: wt, tool_name: 'Edit', tool_input: { file_path: file } });
   assert.match(pre(path.join(parent, 'compose.yml')), /shared folder/);
   assert.match(pre(path.join(api, 'f.txt')), /MAIN checkout/);
   assert.equal(pre(path.join(wt, 'f.txt')), '');
+  const claudeHome = path.join(parent, '.claude-home'); // planos e memória do próprio Claude ficam liberados
+  const own = s.hook(
+    { hook_event_name: 'PreToolUse', session_id: 'p', cwd: wt, tool_name: 'Write', tool_input: { file_path: path.join(claudeHome, 'plans', 'x.md') } },
+    { CLAUDE_CONFIG_DIR: claudeHome },
+  );
+  assert.equal(own, '');
   // a cópia acompanha mudanças no CLAUDE.md da pasta pai quando a task é regravada
   s.write(path.join(parent, 'CLAUDE.md'), 'Use make dev now.\n');
   s.cliJson('promote', 'from-parent', 'web');
@@ -351,9 +372,65 @@ test('parent folder: a folder that is not a repo stands for the repos inside it'
   assert.doesNotMatch(md(), /docker compose/);
 
   const res = s.cliJson('sync-main', '--sources', folders, '--dry-run');
-  assert.deepEqual(res.map((r) => r.id), ['api', 'web']);
+  assert.deepEqual(res.map((r) => r.id), ['web', 'api']);
   const def = s.cliJson('sync-main', parent, '--dry-run');
-  assert.deepEqual(def.map((r) => r.id), ['api', 'web']);
+  assert.deepEqual(def.map((r) => r.id), ['api', 'web'], 'the link to api is not synced twice');
+
+  // o Claude rodando na própria pasta pai pode mexer em qualquer repo dentro dela
+  s.hook({ hook_event_name: 'UserPromptSubmit', session_id: 'atparent', cwd: parent, prompt: 'x' });
+  const busy = s.cliJson('sync-main', '--sources', folders, '--dry-run');
+  assert.deepEqual(busy.map((r) => r.status), ['skipped', 'skipped']);
+  assert.match(busy[0].message, /working in the folder that contains this repo/);
+  // com duas sessões, o motivo é o da mais relevante (no próprio repo, antes da pasta pai)
+  s.hook({ hook_event_name: 'UserPromptSubmit', session_id: 'inapi', cwd: api, prompt: 'x' });
+  const both = Object.fromEntries(s.cliJson('sync-main', '--sources', folders, '--dry-run').map((r) => [r.id, r]));
+  assert.match(both.api.message, /working in this repo \(session inapi,/);
+  assert.equal(both.api.busySession, 'inapi');
+  assert.match(both.web.message, /session atparent/);
+  // "atualizar mesmo assim" libera só a sessão confirmada: a outra ainda bloqueia
+  const one = s.cliJson('sync-main', '--sources', folders, '--dry-run', '--include-busy-repos', JSON.stringify([{ path: api, session: 'inapi' }]));
+  assert.match(one.find((r) => r.id === 'api').message, /session atparent/);
+  // sem sessão (caminhos separados por vírgula, na CLI): libera o repo inteiro
+  const some = s.cliJson('sync-main', '--sources', folders, '--dry-run', '--include-busy-repos', api);
+  assert.deepEqual(some.map((r) => [r.id, r.status]), [['web', 'skipped'], ['api', 'ok']]);
+});
+
+test('parent folder: the home folder never counts as one', (t) => {
+  const s = sandbox();
+  t.after(s.cleanup);
+  const api = s.repo('api');
+  const home = path.dirname(api);
+  s.write(path.join(home, 'CLAUDE.md'), 'personal notes\n');
+  const task = s.cliJsonEnv(
+    { HOME: home, USERPROFILE: home },
+    'create', 'from-home', '--sources', JSON.stringify([{ id: 'me', path: home }]), '--edit', 'api',
+    '--options', JSON.stringify({ root: path.join(s.R, 'tasks'), withDeps: false }),
+  );
+  assert.deepEqual(task.repos.map((r) => [r.id, r.parent]), [['api', undefined]]);
+  assert.doesNotMatch(fs.readFileSync(path.join(task.dir, 'CLAUDE.md'), 'utf8'), /Shared folder|personal notes/);
+  const wt = path.join(task.dir, 'api');
+  const write = s.hook({ hook_event_name: 'PreToolUse', session_id: 'h', cwd: wt, tool_name: 'Write', tool_input: { file_path: path.join(home, '.claude', 'plans', 'x.md') } });
+  assert.equal(write, '');
+  // uma sessão rodando na pasta pessoal não trava o sync de todos os repos
+  s.hook({ hook_event_name: 'UserPromptSubmit', session_id: 'athome', cwd: home, prompt: 'x' });
+  const [r] = s.cliJsonEnv({ HOME: home, USERPROFILE: home }, 'sync-main', '--repos', api, '--dry-run');
+  assert.equal(r.status, 'ok');
+});
+
+test('parent folder: repos with the same name in two folders get distinct names', (t) => {
+  const s = sandbox();
+  t.after(s.cleanup);
+  const api = s.repo('api');
+  const other = path.join(s.R, 'other', 'api');
+  fs.mkdirSync(other, { recursive: true });
+  s.run('git', ['init', '-q', '-b', 'main', other]);
+  s.write(path.join(other, 'f.txt'), 'x\n');
+  s.commit(other, 'init');
+  const task = s.create('twins', [path.dirname(api), other], 'api,other-api');
+  assert.deepEqual(task.repos.map((r) => [r.id, r.source]), [['api', api], ['other-api', other]]);
+  assert.equal(s.git(path.join(task.dir, 'other-api'), 'branch', '--show-current'), 'task/twins');
+  const res = s.cliJson('sync-main', '--sources', JSON.stringify([{ id: 'proj', path: path.dirname(api) }, { id: 'api', path: other }]), '--dry-run');
+  assert.deepEqual(res.map((r) => r.id), ['api', 'other-api'], 'the report uses the same distinct names');
 });
 
 test('sync-main: skips repos where Claude is working', (t) => {
@@ -380,6 +457,8 @@ test('session status: an interrupted or long-silent turn stops counting as worki
     working: ['working', 2, [msg('user', '[Request interrupted by user]'), msg('user', 'next prompt'), toolUse, msg('assistant', 'sub', { isSidechain: true })]],
     stale: ['working', 45, [toolUse]],
     waiting: ['needs_input', 120, [toolUse]],
+    notified: ['working', 2, [toolUse, msg('user', '[Request interrupted by user]')]],
+    ancient: ['working', 25 * 60, [toolUse]],
   };
   const repos = {};
   for (const [name, [state, minutesAgo, lines]] of Object.entries(cases)) {
@@ -391,13 +470,20 @@ test('session status: an interrupted or long-silent turn stops counting as worki
       JSON.stringify({ sessionId: name, state, cwd: repos[name], transcriptPath, updatedAt: Date.now() - minutesAgo * 60_000 }),
     );
   }
+  // um aviso que não muda nada (idle_prompt) depois da interrupção não faz a sessão voltar a "trabalhando"
+  s.hook({ hook_event_name: 'Notification', session_id: 'notified', cwd: repos.notified, notification_type: 'idle_prompt', message: 'Claude is waiting for your input' });
   const by = Object.fromEntries(s.cliJson('sync-main', '--repos', Object.values(repos).join(','), '--dry-run').map((r) => [r.id, r]));
+  assert.equal(by.notified.status, 'ok');
   assert.equal(by.interrupted.status, 'ok');
   assert.equal(by['interrupted-tool'].status, 'ok');
   assert.equal(by['interrupted-now'].status, 'skipped', 'right after an event the state is trusted');
   assert.equal(by.working.status, 'skipped');
   assert.match(by.working.message, /working in this repo \(session working, last activity 2min ago\)/);
-  assert.equal(by.stale.status, 'ok', '30+ min of "working" without any event is a stuck state');
+  // 30+ min de "trabalhando" sem eventos aparece como "sem atividade", mas o sync continua pulando:
+  // um único comando longo também fica esse tempo sem eventos
+  assert.equal(by.stale.status, 'skipped');
+  assert.match(by.stale.message, /last activity 45min ago/);
+  assert.equal(by.ancient.status, 'ok', 'a session the panel no longer shows (24h+) does not block');
   assert.equal(by.waiting.status, 'skipped', 'waiting for a permission for hours is normal');
   assert.match(by.waiting.message, /waiting for you in this repo \(session waiting, for 2h\)/);
 

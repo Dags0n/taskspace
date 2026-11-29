@@ -19,6 +19,7 @@ import {
   createTask,
   expandPath,
   expandSources,
+  isHomeOrAbove,
   getTask,
   listTasks,
   promoteRepo,
@@ -43,7 +44,8 @@ function help(): string {
   taskspace prs <task> [--no-gh]
   taskspace pr <task> [--title <title>] [--draft] [--allow-dirty]
   taskspace finish <task> [--wait-pid <pid>] [--notify]
-  taskspace sync-main [folder | --from <ws> | --sources <json> | --repos a,b] [--dry-run] [--branch <b>] [--include-busy]
+  taskspace sync-main [folder | --from <ws> | --sources <json> | --repos a,b] [--dry-run] [--branch <b>]
+                   [--include-busy | --include-busy-repos a,b]
                    # checkout of the default branch + pull --ff-only in each repo (skips repos where Claude is working)
   taskspace list
   taskspace status [--watch] [--all]
@@ -174,25 +176,60 @@ async function notifyOutcome<T>(notify: boolean, okMessage: string, fn: () => Pr
   }
 }
 
-/** Repos onde um Claude está trabalhando (ou esperando você): o sync não troca a branch embaixo dele. */
-function busyRepos(repos: string[]): Map<string, string> {
-  const skip = new Map<string, string>();
+/** Repo que o usuário mandou atualizar mesmo assim; com `session`, só aquela sessão deixa de contar. */
+interface AllowBusy {
+  path: string;
+  session?: string;
+}
+
+/**
+ * Repos com o Claude no meio de um turno (o sync não troca a branch embaixo dele), com o motivo.
+ * Com várias sessões no mesmo repo, o motivo é o da mais relevante: viva antes de "sem atividade",
+ * no próprio repo antes de na pasta pai, e a mais recente.
+ */
+function busyRepos(repos: string[], allowed: AllowBusy[] = []): Map<string, { reason: string; session?: string }> {
+  const best = new Map<string, { reason: string; session: string; rank: number; at: number }>();
+  const ok = allowed.map((a) => ({ path: realpathSafe(a.path), session: a.session }));
   for (const s of listSessions()) {
-    if ((s.state !== 'working' && s.state !== 'needs_input') || !s.cwd) continue;
+    // "sem atividade" (stale) só muda o painel: um único comando longo também passa 30 min sem eventos.
+    // Sessão que o painel não mostra mais (isRelevant) não bloqueia: você não teria como ver o motivo.
+    const busy = s.state === 'working' || s.state === 'needs_input' || s.inferred === 'stale';
+    if (!busy || !s.cwd || !isRelevant(s)) continue;
     const cwd = realpathSafe(s.cwd);
+    // uma sessão numa pasta pai pode mexer em qualquer repo dentro dela (a pasta pessoal não conta)
+    const parentCwd = !isHomeOrAbove(cwd);
+    const id = s.sessionId.slice(0, 8);
+    const ago = timeAgo(s.updatedAt); // o tempo sem eventos ajuda a ver quando é uma sessão presa
+    const waiting = s.state === 'needs_input';
     for (const r of repos) {
-      if (!isInside(cwd, realpathSafe(r))) continue;
-      const id = s.sessionId.slice(0, 8);
-      // o tempo sem eventos ajuda a ver quando é uma sessão presa
-      skip.set(
-        r,
-        s.state === 'working'
-          ? t('Claude is working in this repo (session {0}, last activity {1} ago)', id, timeAgo(s.updatedAt))
-          : t('Claude is waiting for you in this repo (session {0}, for {1})', id, timeAgo(s.updatedAt)),
-      );
+      const repo = realpathSafe(r);
+      if (ok.some((a) => a.path === repo && (!a.session || a.session === s.sessionId))) continue;
+      const inside = isInside(cwd, repo);
+      if (!inside && !(parentCwd && isInside(repo, cwd))) continue;
+      const rank = (s.inferred === 'stale' ? 0 : 2) + (inside ? 1 : 0);
+      const prev = best.get(r);
+      if (prev && (prev.rank > rank || (prev.rank === rank && prev.at >= s.updatedAt))) continue;
+      const reason = inside
+        ? waiting
+          ? t('Claude is waiting for you in this repo (session {0}, for {1})', id, ago)
+          : t('Claude is working in this repo (session {0}, last activity {1} ago)', id, ago)
+        : waiting
+          ? t('Claude is waiting for you in the folder that contains this repo (session {0}, for {1})', id, ago)
+          : t('Claude is working in the folder that contains this repo (session {0}, last activity {1} ago)', id, ago);
+      best.set(r, { reason, session: s.sessionId, rank, at: s.updatedAt });
     }
   }
-  return skip;
+  return new Map([...best].map(([r, b]) => [r, { reason: b.reason, session: b.session }]));
+}
+
+/** --include-busy-repos: JSON (a extensão manda [{path, session}]) ou caminhos separados por vírgula. */
+function allowBusyList(v: string | undefined): AllowBusy[] {
+  if (!v) return [];
+  const list: (string | AllowBusy)[] = v.trim().startsWith('[') ? JSON.parse(v) : v.split(',');
+  return list
+    .map((a) => (typeof a === 'string' ? { path: a.trim() } : a))
+    .filter((a) => a.path)
+    .map((a) => ({ ...a, path: path.resolve(a.path) }));
 }
 
 async function main(json: boolean): Promise<unknown> {
@@ -333,8 +370,11 @@ async function main(json: boolean): Promise<unknown> {
     }
     case 'sync-main': {
       let repos: string[];
-      if (str(flags.sources)) repos = expandSources(JSON.parse(str(flags.sources)!) as SourceFolder[]).map((s) => s.path);
-      else if (str(flags.from)) repos = expandSources(readWorkspaceFolders(path.resolve(str(flags.from)!))).map((s) => s.path);
+      // nomes do relatório: os das pastas abertas (dois "api" de pastas diferentes não ficam iguais)
+      const ids = new Map<string, string>();
+      const fromFolders = (folders: SourceFolder[]) => expandSources(folders).map((s) => (ids.set(s.path, s.id), s.path));
+      if (str(flags.sources)) repos = fromFolders(JSON.parse(str(flags.sources)!));
+      else if (str(flags.from)) repos = fromFolders(readWorkspaceFolders(path.resolve(str(flags.from)!)));
       else if (str(flags.repos)) repos = str(flags.repos)!.split(',').map((p) => path.resolve(p.trim()));
       // padrão: os repos que são subpastas da pasta indicada (ou da atual)
       else repos = childRepos(path.resolve(pos[0] ?? process.cwd()));
@@ -344,14 +384,15 @@ async function main(json: boolean): Promise<unknown> {
       const results = await syncMain(repos, {
         branch: str(flags.branch),
         dryRun,
-        skip: flags['include-busy'] ? new Map() : busyRepos(repos),
+        skip: flags['include-busy'] ? new Map() : busyRepos(repos, allowBusyList(str(flags['include-busy-repos']))),
+        ids,
         onResult: (r) => json && log(`${r.status === 'ok' ? '✔' : r.status === 'skipped' ? '⏸' : '✖'} ${r.id}: ${r.message}`),
       });
       if (!json) {
         const rep = formatSyncReport(results, dryRun, !!process.stdout.isTTY);
         console.log(rep.text);
         if (results.some((r) => r.status === 'skipped')) {
-          console.log(`\n${t('To update the skipped repos anyway, run again with --include-busy (best when the session is stuck).')}`);
+          console.log(`\n${t('To update the skipped repos anyway, run again with --include-busy-repos <paths> (only those) or --include-busy (all); best when the session is stuck.')}`);
         }
         if (rep.problems) process.exitCode = 1;
       }

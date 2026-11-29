@@ -168,6 +168,10 @@ export function applyEvent(cur: SessionState | undefined, input: any, now: numbe
       if (NEEDS_INPUT_NOTIFICATIONS.has(input.notification_type)) {
         next.state = 'needs_input';
         next.needs = trunc(input.message, 160) ?? input.notification_type;
+      } else if (cur) {
+        // aviso que não muda nada (ex.: idle_prompt depois de uma interrupção) não é atividade: sem isso,
+        // a sessão interrompida voltaria a parecer "trabalhando" por alguns segundos, com aviso e tudo
+        next.updatedAt = cur.updatedAt;
       }
       break;
     case 'Stop':
@@ -251,7 +255,7 @@ export function endsWithInterrupt(transcript: string | undefined): boolean {
       break;
     }
   } catch {
-    /* ilegível agora: fica como está */
+    return false; // ilegível agora (ex.: arquivo em uso no Windows): fica como está e tenta de novo depois
   }
   tailCache.set(transcript, { size: st.size, mtimeMs: st.mtimeMs, interrupted });
   return interrupted;
@@ -266,7 +270,9 @@ function inferState(s: SessionState, now: number): void {
     s.inferred = 'interrupted';
     s.needs = undefined;
   } else if (s.state === 'working' && quiet > STALE_WORKING_AFTER) {
-    // esperar você (permissão, pergunta) por horas é normal; trabalhar sem nenhum evento por 30 min, não
+    // Esperar você (permissão, pergunta) por horas é normal; trabalhar sem nenhum evento por 30 min, não.
+    // Só muda o que o painel mostra: um único comando longo também passa 30 min sem eventos, então o
+    // sync continua pulando o repo (busyRepos) e quem decide é você ("Atualizar pulados…").
     s.state = 'idle';
     s.inferred = 'stale';
   }

@@ -69,7 +69,10 @@ function hasDotGit(dir: string): boolean {
   return fs.existsSync(path.join(dir, '.git'));
 }
 
-/** Repos nas subpastas diretas de `dir` (segue links simbólicos, ignora pastas ocultas), em ordem alfabética. */
+/**
+ * Repos nas subpastas diretas de `dir` (segue links simbólicos, ignora pastas ocultas), em ordem alfabética.
+ * Um repo alcançável por dois nomes (pasta e link para ela) aparece uma vez só.
+ */
 export function childRepos(dir: string): string[] {
   let names: string[];
   try {
@@ -77,16 +80,30 @@ export function childRepos(dir: string): string[] {
   } catch {
     return [];
   }
-  return names
-    .sort()
-    .map((n) => path.join(dir, n))
-    .filter((p) => {
-      try {
-        return fs.statSync(p).isDirectory() && hasDotGit(p);
-      } catch {
-        return false;
-      }
-    });
+  // por repo de verdade: a pasta ganha do link, qualquer que seja a ordem dos nomes
+  const chosen = new Map<string, { p: string; link: boolean }>();
+  for (const n of names.sort()) {
+    const p = path.join(dir, n);
+    let link: boolean;
+    try {
+      if (!fs.statSync(p).isDirectory() || !hasDotGit(p)) continue;
+      link = fs.lstatSync(p).isSymbolicLink();
+    } catch {
+      continue;
+    }
+    const real = realpathSafe(p);
+    const prev = chosen.get(real);
+    if (!prev || (prev.link && !link)) chosen.set(real, { p, link });
+  }
+  return [...chosen.values()].map((c) => c.p).sort();
+}
+
+/**
+ * A pasta pessoal (e as acima dela) nunca conta como pasta pai: o que está solto nela (~/.claude,
+ * Documents...) não é do projeto, e a trava de edição bloquearia até o próprio Claude.
+ */
+export function isHomeOrAbove(dir: string): boolean {
+  return isInside(realpathSafe(os.homedir()), realpathSafe(dir));
 }
 
 /**
@@ -96,17 +113,35 @@ export function childRepos(dir: string): string[] {
  */
 export function expandSources(folders: SourceFolder[]): SourceFolder[] {
   const out: SourceFolder[] = [];
-  const seen = new Set<string>();
+  const byPath = new Map<string, SourceFolder>();
   const add = (s: SourceFolder) => {
     const key = realpathSafe(s.path);
-    if (seen.has(key)) return;
-    seen.add(key);
-    out.push(s);
+    const prev = byPath.get(key);
+    if (prev) {
+      // aberto direto e também dentro de uma pasta pai: fica uma vez só, mas lembra da pasta pai
+      prev.parent ??= s.parent;
+      return;
+    }
+    const copy = { ...s };
+    byPath.set(key, copy);
+    out.push(copy);
   };
   for (const f of folders) {
     const children = hasDotGit(f.path) ? [] : childRepos(f.path);
     if (!children.length) add(f);
-    for (const p of children) add({ id: path.basename(p), path: p, parent: f.path });
+    const parent = isHomeOrAbove(f.path) ? undefined : f.path;
+    for (const p of children) add({ id: path.basename(p), path: p, ...(parent ? { parent } : {}) });
+  }
+  // Nomes repetidos (o api de duas pastas pai): o primeiro fica, os outros levam o nome da pasta de cima.
+  const ids = new Set<string>();
+  for (const s of out) {
+    if (ids.has(s.id)) {
+      const base = `${path.basename(s.parent ?? path.dirname(s.path))}-${path.basename(s.path)}`;
+      let id = base;
+      for (let n = 2; ids.has(id); n++) id = `${base}-${n}`;
+      s.id = id;
+    }
+    ids.add(s.id);
   }
   return out;
 }
@@ -195,13 +230,51 @@ export function getTask(id: string): Task {
   return found;
 }
 
-/** Pastas pai de onde vieram os repos da task (ver SourceFolder.parent). */
+/** Pastas pai de onde vieram os repos da task (ver SourceFolder.parent); a pasta pessoal nunca conta. */
 export function taskParents(task: Task): string[] {
-  return [...new Set(task.repos.map((r) => r.parent).filter((p): p is string => !!p))];
+  // tasks da 0.5.0/0.5.1 podem ter gravado a pasta pessoal como pasta pai
+  return [...new Set(task.repos.map((r) => r.parent).filter((p): p is string => !!p && !isHomeOrAbove(p)))];
 }
 
 /** Instruções que o Claude leria na pasta pai, se rodasse nela. */
-const PARENT_MEMORY = ['CLAUDE.md', 'CLAUDE.local.md'];
+const PARENT_MEMORY = ['CLAUDE.md', 'CLAUDE.local.md', '.claude/CLAUDE.md'];
+
+/**
+ * Os imports `@caminho` são relativos ao arquivo que os contém; na cópia dentro da task viram absolutos.
+ * Só os que apontam para algo que existe (menções como @fulano ficam como estão) e fora de blocos e
+ * trechos de código, como o próprio Claude Code faz. O caminho sai com / e espaços escapados (`\ `),
+ * que é o que o Claude Code entende como um caminho só.
+ */
+function absoluteImports(text: string, base: string): string {
+  let fence: string | undefined; // marcador que abriu o bloco de código atual (``` ou ~~~, com o tamanho)
+  return text
+    .split('\n')
+    .map((line) => {
+      const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+      if (fence) {
+        if (marker && marker[0] === fence[0] && marker.length >= fence.length && line.trim() === marker) fence = undefined;
+        return line;
+      }
+      if (marker) {
+        fence = marker;
+        return line;
+      }
+      return line.replace(
+        /(`+)[\s\S]*?\1|(^|\s)@((?:\\ |\\(?! )|[^\s\\])+?)([.,;:!?)]*)(?=\s|$)/g,
+        (m, ticks: string | undefined, pre: string, ref: string, punct: string) => {
+          if (ticks) return m; // trecho de código
+          // pontuação colada ("veja @docs/x.md.") fica fora do caminho, mas continua no texto
+          const rel = ref.replace(/\\ /g, ' ');
+          if (rel.startsWith('~') || path.isAbsolute(rel)) return m;
+          const abs = path.join(base, rel);
+          if (!fs.existsSync(abs)) return m;
+          return `${pre}@${toPosix(abs).replace(/ /g, '\\ ')}${punct}`;
+        },
+      );
+    })
+    .join('\n');
+}
+
 const MAX_LOOSE = 40;
 
 function isDir(p: string): boolean {
@@ -214,7 +287,6 @@ function isDir(p: string): boolean {
 
 /** A pasta pai não vai para a janela da task: o CLAUDE.md conta onde ela está, o que tem nela e copia as instruções dela. */
 function renderParent(task: Task, parent: string): string[] {
-  const repos = new Set(childRepos(parent).map((p) => path.basename(p)));
   let names: string[] = [];
   try {
     names = fs.readdirSync(parent);
@@ -222,7 +294,7 @@ function renderParent(task: Task, parent: string): string[] {
     return [];
   }
   const loose = names
-    .filter((n) => !n.startsWith('.') && !repos.has(n) && !PARENT_MEMORY.includes(n) && !isInside(task.dir, path.join(parent, n)))
+    .filter((n) => !n.startsWith('.') && !hasDotGit(path.join(parent, n)) && !PARENT_MEMORY.includes(n) && !isInside(task.dir, path.join(parent, n)))
     .sort()
     .map((n) => `\`${n}${isDir(path.join(parent, n)) ? '/' : ''}\``);
   const lines = [
@@ -235,13 +307,14 @@ function renderParent(task: Task, parent: string): string[] {
     lines.push(`Other files there: ${loose.slice(0, MAX_LOOSE).join(', ')}${more}`, '');
   }
   for (const name of PARENT_MEMORY) {
+    const file = path.join(parent, name);
     let text: string;
     try {
-      text = fs.readFileSync(path.join(parent, name), 'utf8').trim();
+      text = fs.readFileSync(file, 'utf8').trim();
     } catch {
       continue;
     }
-    if (text) lines.push(`### Instructions from \`${path.join(parent, name)}\` (copy kept up to date by Taskspace)`, '', text, '');
+    if (text) lines.push(`### Instructions from \`${file}\` (copy kept up to date by Taskspace)`, '', absoluteImports(text, path.dirname(file)), '');
   }
   return lines;
 }

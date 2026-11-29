@@ -24,7 +24,6 @@ import {
   sessionHint,
   sessionLabel,
   sessionStateLabel,
-  stateHint,
   stateLabel,
   timeAgo,
 } from './core/sessions';
@@ -328,7 +327,8 @@ class TasksProvider implements vscode.TreeDataProvider<Node> {
     item.description = [`${edits.length} ✏️ · ${contexts.length} 👁`, here ? t('this window') : open ? t('open') : ''].filter(Boolean).join(' · ');
     const md = new vscode.MarkdownString();
     md.appendMarkdown(`**${task.name}** · \`task/${task.id}\`\n\n`);
-    if (top) md.appendMarkdown(`${STATE_ICON[top]} ${stateHint(top)}\n\n`);
+    const topSession = top && sessions.find((s) => s.state === top);
+    if (top && topSession) md.appendMarkdown(`${STATE_ICON[top]} ${sessionHint(topSession)}\n\n`);
     md.appendMarkdown(`${t('**Editable** (worktrees):')} ${edits.map((r) => r.id).join(', ') || '-'}\n\n`);
     md.appendMarkdown(`${t('**Context** (read-only):')} ${contexts.map((r) => r.id).join(', ') || '-'}\n\n`);
     md.appendMarkdown(`\`${task.dir}\`\n\n---\n\n`);
@@ -589,18 +589,22 @@ async function syncMainCmd(): Promise<void> {
   const DETAILS = t('Show details');
   const WITH_SKIPPED = changes.length ? t('Update {0} + skipped…', changes.length) : t('Update skipped…');
   const pick = await vscode.window.showWarningMessage(
-    changes.length ? t('Update the default branch of {0} repo(s)?', changes.length) : t('Nothing to update'),
+    changes.length
+      ? t('Update the default branch of {0} repo(s)?', changes.length)
+      : skipped.length
+        ? t('{0} repo(s) skipped because Claude seems to be in the middle of a turn', skipped.length)
+        : t('Nothing to update'),
     { modal: true, detail },
     ...(changes.length ? [UPDATE] : []),
     ...(skipped.length ? [WITH_SKIPPED] : []),
     DETAILS,
   );
-  if (pick === WITH_SKIPPED) return offerSkipped(sources, skipped, changes);
+  if (pick === WITH_SKIPPED) return offerSkipped(skipped, changes);
   if (pick === DETAILS) output.show(true);
   if (pick !== UPDATE) return;
 
   // Só nos repos que a simulação aprovou e você confirmou (as checagens rodam de novo).
-  const targets = sources.filter((s) => changes.some((r) => realpathSafe(r.path) === realpathSafe(s.path)));
+  const targets = asSources(changes);
   try {
     const res: RepoSyncResult[] = await vscode.window.withProgress(
       { location: vscode.ProgressLocation.Notification, title: t('Taskspace: updating the default branch') },
@@ -619,11 +623,17 @@ async function syncMainCmd(): Promise<void> {
   }
 }
 
+/** Resultados → repos para rodar de novo (pelos caminhos dos resultados: uma pasta pai já vem expandida). */
+function asSources(results: RepoSyncResult[]): SourceFolder[] {
+  return results.map((r) => ({ id: r.id, path: r.path }));
+}
+
 /**
  * Repos pulados porque o Claude parece estar no meio de um turno neles: confirma o risco e atualiza
- * mesmo assim (as outras travas continuam valendo). `also`: repos sem risco a atualizar na mesma leva.
+ * mesmo assim (as outras travas continuam valendo). `also`: repos sem risco a atualizar na mesma leva;
+ * eles continuam sendo pulados se o Claude começar a trabalhar neles nesse meio tempo.
  */
-async function offerSkipped(sources: SourceFolder[], skipped: RepoSyncResult[], also: RepoSyncResult[] = []): Promise<void> {
+async function offerSkipped(skipped: RepoSyncResult[], also: RepoSyncResult[] = []): Promise<void> {
   const ANYWAY = t('Update anyway');
   const pick = await vscode.window.showWarningMessage(
     t('Update {0} repo(s) where Claude seems to be in the middle of a turn?', skipped.length),
@@ -638,23 +648,22 @@ async function offerSkipped(sources: SourceFolder[], skipped: RepoSyncResult[], 
     ANYWAY,
   );
   if (pick !== ANYWAY) return;
-  const picked = [...skipped, ...also];
-  const targets = sources.filter((s) => picked.some((r) => realpathSafe(r.path) === realpathSafe(s.path)));
-  return syncMainNow(targets, true);
+  // libera só a sessão que você viu no aviso: outra que comece a trabalhar nesse meio tempo ainda bloqueia
+  return syncMainNow(asSources([...skipped, ...also]), skipped.map((r) => ({ path: r.path, session: r.busySession })));
 }
 
 /**
  * Atualiza direto, sem simulação nem confirmação. As travas são as mesmas da atualização confirmada:
  * só fast-forward, não troca de branch por cima de alteração sem commit que daria conflito, e pula
- * repos com o Claude no meio de um turno (a não ser com includeBusy, que o resumo oferece).
+ * repos com o Claude no meio de um turno (menos os de `allowBusy`, que você confirmou no resumo).
  */
-async function syncMainNow(sources: SourceFolder[], includeBusy = false): Promise<void> {
+async function syncMainNow(sources: SourceFolder[], allowBusy: { path: string; session?: string }[] = []): Promise<void> {
   let res: RepoSyncResult[];
   try {
     res = await vscode.window.withProgress(
       { location: vscode.ProgressLocation.Notification, title: t('Taskspace: updating the default branch') },
       (progress) =>
-        runCli(['sync-main', '--sources', JSON.stringify(sources), ...(includeBusy ? ['--include-busy'] : [])], (line) =>
+        runCli(['sync-main', '--sources', JSON.stringify(sources), ...(allowBusy.length ? ['--include-busy-repos', JSON.stringify(allowBusy)] : [])], (line) =>
           progress.report({ message: line }),
         ),
     );
@@ -681,7 +690,7 @@ async function syncMainNow(sources: SourceFolder[], includeBusy = false): Promis
   const SKIPPED = t('Update skipped…');
   const show = rep.problems || carried.length || skipped.length ? vscode.window.showWarningMessage : vscode.window.showInformationMessage;
   const p = await show(`Taskspace: ${parts.join(' · ')}.${note}`, ...(skipped.length ? [SKIPPED] : []), DETAILS);
-  if (p === SKIPPED) return offerSkipped(sources, skipped);
+  if (p === SKIPPED) return offerSkipped(skipped);
   if (p) output.show(true);
 }
 
@@ -1455,12 +1464,31 @@ export function activate(ctx: vscode.ExtensionContext): void {
       }, 300);
     };
     refreshMemory();
-    for (const parent of taskParents(thisTask)) {
+    ctx.subscriptions.push({ dispose: () => clearTimeout(pending) });
+    const parents = taskParents(thisTask);
+    const watched = new Set<string>();
+    // a pasta pai e a .claude dela; a .claude pode aparecer depois, e aí passa a ser observada também
+    const onChange = () => {
+      refreshMemory();
+      for (const p of parents) watchDir(path.join(p, '.claude'));
+    };
+    const watchDir = (dir: string) => {
+      if (watched.has(dir)) return;
       try {
-        watchers.push(fs.watch(parent, refreshMemory));
+        const w = fs.watch(dir, onChange);
+        w.on('error', () => {
+          w.close(); // pasta renomeada/apagada: para de observar em vez de estourar
+          watched.delete(dir);
+        });
+        watched.add(dir);
+        watchers.push(w);
       } catch {
-        /* a pasta pai sumiu */
+        /* a pasta não existe (ainda) */
       }
+    };
+    for (const p of parents) {
+      watchDir(p);
+      watchDir(path.join(p, '.claude'));
     }
   }
   const tick = setInterval(refresh, 30_000);
