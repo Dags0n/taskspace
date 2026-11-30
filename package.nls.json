@@ -38,7 +38,7 @@
   "config.dependencyDirs": "Folder names treated as dependencies and copied into worktrees (for example `vendor`, `node_modules`).",
   "config.personalFiles": "Personal files that follow you into every task even when uncommitted (gitignore-style patterns). They are kept **out of the task's commits**. Tip: use the 📌 button in *Bring Files from Main* to add one.",
   "config.tasksRoot": "Folder where tasks are created (`~` allowed). Empty = next to the common folder of your repos (e.g. `~/code/product` → `~/code/product.tasks`).",
-  "config.osNotifications": "Show a system notification when a session needs you and no VS Code window is focused (macOS, Windows, and Linux with `notify-send`).",
+  "config.osNotifications": "Show a system notification when a session needs you and no VS Code window is focused (macOS, Windows, and Linux with `notify-send`). On macOS, clicking it brings the session's window forward; the system asks once for permission.",
   "config.ignoredNoise": "Git-ignored files hidden from *Bring Files from Main* because they are just noise (caches, builds, logs). Gitignore-style patterns.",
   "capabilities.untrusted": "Taskspace runs git commands and creates worktrees in your repositories, so it needs a trusted workspace.",
   "config.language": "Language of Taskspace's panel, messages and notifications. Command names and setting descriptions always follow VS Code's display language.",

@@ -2,7 +2,7 @@
   "name": "taskspace",
   "displayName": "Taskspace",
   "description": "%description%",
-  "version": "0.5.2",
+  "version": "0.6.0",
   "publisher": "dags0n",
   "license": "MIT",
   "icon": "resources/icon.png",
@@ -53,7 +53,8 @@
     "taskspace": "./dist/cli.js"
   },
   "activationEvents": [
-    "onStartupFinished"
+    "onStartupFinished",
+    "onUri"
   ],
   "contributes": {
     "viewsContainers": {
@@ -482,7 +483,8 @@
     "typecheck": "tsc --noEmit",
     "check": "npm run typecheck && npm run build",
     "test": "node --test --test-reporter=spec test/taskspace.test.mjs test/i18n.test.mjs",
-    "package": "npx --yes @vscode/vsce@4.1.1 package -o taskspace.vsix"
+    "notifier": "node scripts/build-notifier.mjs",
+    "package": "node scripts/build-notifier.mjs && npx --yes @vscode/vsce@4.1.1 package -o taskspace.vsix"
   },
   "devDependencies": {
     "@types/node": "20.17.6",

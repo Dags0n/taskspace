@@ -12,7 +12,7 @@ Cada task é uma cópia isolada do seu workspace: os repos que ela altera ganham
 
 - **Tasks em vários repos.** Crie uma task a partir das pastas abertas no VS Code: um repo, uma pasta pai com os seus repos dentro, ou um workspace multi-root. Com uma pasta pai, o Claude da task continua recebendo o `CLAUDE.md` dela e sabe onde estão os arquivos compartilhados (`docker-compose.yml`, docs...). Escolha os repos que ela vai alterar: ✏️ os editáveis ganham um worktree, 👁 os de contexto ficam como estão, para o agente continuar vendo o sistema todo. Cada task abre na própria janela.
 - **Seu ambiente vai junto.** Arquivos pessoais (`.env`, `.claude/`, `CLAUDE.md` local...) são copiados para cada worktree e ficam fora dos commits da task. As dependências (`node_modules`, `vendor`) também, com clone copy-on-write quando o disco suporta (APFS, Btrfs, XFS).
-- **Status ao vivo das sessões.** Veja qual sessão do Claude está 🔵 trabalhando, 🟡 precisa de você (permissão, pergunta, aprovar plano), ✅ pronta ou 🔴 com erro. A barra de status conta quem precisa de você, e você recebe um aviso quando uma sessão para, mesmo com o VS Code em segundo plano.
+- **Status ao vivo das sessões.** Veja qual sessão do Claude está 🔵 trabalhando, 🟡 precisa de você (permissão, pergunta, aprovar plano), ✅ pronta ou 🔴 com erro. A barra de status conta quem precisa de você, e você recebe um aviso quando uma sessão para, mesmo com o VS Code em segundo plano. O aviso diz onde a sessão está (`alwaysfit › api`, ou a task), e clicar nele traz a janela dessa sessão; no macOS, o sistema pergunta uma vez se o Taskspace pode enviar notificações.
 - **Bloqueio de edição.** O Claude não consegue editar repos de contexto, o checkout principal de um repo editável nem os arquivos compartilhados da pasta pai, e recebe o caminho certo no worktree.
 - **Trazer arquivos da main.** Precisa de algo não commitado do checkout principal? Escolha os arquivos: o Taskspace aplica só a sua alteração (com merge de 3 vias se a main andou) ou copia não rastreados e ignorados.
 - **Revisar e entregar.** Veja o que a task mudou no editor de alterações do VS Code, abra um PR por repo com os PRs ligados entre si, e **Finalize** a task depois do merge para limpar worktrees e branches. Nada com trabalho pendente é apagado sem uma escolha explícita.
@@ -39,7 +39,7 @@ O guia **Primeiros passos** (`?` na view do Taskspace) mostra os mesmos passos d
 
 ## O que o Taskspace muda na sua máquina
 
-- `~/.taskspace/`: status das sessões, índice das tasks e o hook instalado.
+- `~/.taskspace/`: status das sessões, índice das tasks e o hook instalado. No macOS também `bin/Taskspace.app`, um app pequeno que só mostra as notificações do Taskspace (para o clique abrir a janela certa do VS Code).
 - `~/.claude/settings.json`: os hooks do Taskspace (marcados com `--taskspace-hook`), só com a sua permissão. Um backup por dia em `settings.json.taskspace-backup-AAAA-MM-DD`. **Taskspace: Remover os hooks do Claude Code** tira tudo.
 - `<repos>.tasks/<task>/`: a pasta de cada task, ao lado dos seus repos por padrão (`taskspace.tasksRoot` muda isso).
 - `.git/info/exclude` dos repos: um bloco com o nome da task esconde do git os arquivos pessoais dela enquanto a task existir, e sai junto com ela.

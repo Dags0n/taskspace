@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>dev.dags0n.taskspace.notifier</string>
+  <key>CFBundleName</key>
+  <string>Taskspace</string>
+  <key>CFBundleDisplayName</key>
+  <string>Taskspace</string>
+  <key>CFBundleExecutable</key>
+  <string>taskspace-notifier</string>
+  <key>CFBundleIconFile</key>
+  <string>icon</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>__VERSION__</string>
+  <key>CFBundleVersion</key>
+  <string>__VERSION__</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>13.0</string>
+  <!-- sem ícone no Dock nem menu: só mostra notificações -->
+  <key>LSUIElement</key>
+  <true/>
+</dict>
+</plist>

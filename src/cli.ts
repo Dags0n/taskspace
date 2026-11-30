@@ -262,6 +262,7 @@ async function main(json: boolean): Promise<unknown> {
         deps: extra.deps,
         bring: extra.bring,
         sourceWorkspace,
+        origin: extra.origin || (sourceWorkspace ? path.basename(sourceWorkspace).replace(/\.code-workspace$/i, '') : undefined),
         log,
       });
       if (!json) {

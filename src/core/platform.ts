@@ -73,13 +73,77 @@ export function copyTree(src: string, dst: string, isDir: boolean): 'clone' | 'c
   return 'copy';
 }
 
-/** Aviso do sistema operacional (melhor esforço: se a ferramenta não existir, não faz nada). */
-export function systemNotify(title: string, message: string): void {
+export interface OsNotification {
+  title: string;
+  subtitle?: string;
+  body: string;
+  /** link aberto ao clicar (macOS, com o app de notificações) */
+  link?: string;
+}
+
+const LSREGISTER = '/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister';
+const NOTIFIER_EXE = path.join('Contents', 'MacOS', 'taskspace-notifier');
+
+function sameFile(a: string, b: string): boolean {
+  try {
+    return fs.readFileSync(a).equals(fs.readFileSync(b));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Copia o app de notificações do macOS (dist/notifier/Taskspace.app, ver notifier/main.swift) para uma
+ * pasta fixa: a pasta da extensão muda a cada versão, e o macOS guarda a permissão de notificar por app.
+ * Só copia se mudou. Retorna o caminho do app, ou undefined se não houver (fora do macOS, ou pacote sem ele).
+ */
+export function installMacNotifier(extensionPath: string, binDir: string): string | undefined {
+  if (!IS_MAC) return undefined;
+  const src = path.join(extensionPath, 'dist', 'notifier', 'Taskspace.app');
+  if (!fs.existsSync(path.join(src, NOTIFIER_EXE))) return undefined;
+  const dst = path.join(binDir, 'Taskspace.app');
+  try {
+    const plist = path.join('Contents', 'Info.plist');
+    if (!sameFile(path.join(src, NOTIFIER_EXE), path.join(dst, NOTIFIER_EXE)) || !sameFile(path.join(src, plist), path.join(dst, plist))) {
+      fs.rmSync(dst, { recursive: true, force: true });
+      fs.cpSync(src, dst, { recursive: true });
+      fs.chmodSync(path.join(dst, NOTIFIER_EXE), 0o755); // o .vsix (zip) não guarda a permissão de execução
+      execFile(LSREGISTER, ['-f', dst], HIDE, () => {});
+    }
+    return dst;
+  } catch {
+    return undefined;
+  }
+}
+
+function macScriptNotify(n: OsNotification): void {
+  // sai em nome do Script Editor: clicar abre o Script Editor (por isso o app de notificações, quando há)
+  const script = [
+    'on run argv',
+    'display notification (item 3 of argv) with title (item 1 of argv) subtitle (item 2 of argv) sound name "Glass"',
+    'end run',
+  ];
+  execFile('osascript', [...script.flatMap((l) => ['-e', l]), n.title, n.subtitle ?? '', n.body], HIDE, () => {});
+}
+
+/**
+ * Aviso do sistema operacional (melhor esforço: se a ferramenta não existir, não faz nada).
+ * No macOS, com `macApp` (installMacNotifier), o clique abre `link`; sem ele, ou se o app não abrir
+ * (macOS anterior ao 13), avisa pelo AppleScript.
+ */
+export function systemNotify(n: OsNotification, macApp?: string): void {
   const done = () => {};
   if (IS_MAC) {
-    const script = `display notification ${JSON.stringify(message)} with title ${JSON.stringify(title)} sound name "Glass"`;
-    execFile('osascript', ['-e', script], HIDE, done);
-  } else if (IS_WIN) {
+    if (!macApp) return macScriptNotify(n);
+    // -n: uma instância nova por aviso (numa já aberta os argumentos não chegam); -g: sem roubar o foco
+    execFile('open', ['-n', '-g', '-a', macApp, '--args', n.title, n.subtitle ?? '', n.body, n.link ?? ''], HIDE, (err) => {
+      if (err) macScriptNotify(n);
+    });
+    return;
+  }
+  const title = n.title;
+  const message = n.subtitle ? `${n.subtitle}\n${n.body}` : n.body;
+  if (IS_WIN) {
     const esc = (s: string) => s.replace(/'/g, "''");
     const ps = [
       '[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null',

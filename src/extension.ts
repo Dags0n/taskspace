@@ -8,10 +8,10 @@ import { BringReport, LocalItem, kindLabel } from './core/bring';
 import { ghPath } from './core/github';
 import { HooksStatus, deployHook, hooksStatus, installHooks, uninstallHooks } from './core/hooks';
 import { language, setLanguage, t } from './core/i18n';
-import { WindowInfo, claimNotices, listWindows, registerWindow, sendRequest, takeRequests, unregisterWindow } from './core/ipc';
+import { WindowInfo, claimNotices, listWindows, ownerWindow, registerWindow, sendRequest, takeRequests, unregisterWindow } from './core/ipc';
 import { RepoSyncResult, formatSyncReport } from './core/mainsync';
-import { NOTICES_DIR, REQUESTS_DIR, SESSIONS_DIR, TASKSPACE_HOME, TASKS_INDEX_DIR, WINDOWS_DIR, isInside, realpathSafe } from './core/paths';
-import { HIDE, systemNotify, toPosix } from './core/platform';
+import { BIN_DIR, NOTICES_DIR, REQUESTS_DIR, SESSIONS_DIR, TASKSPACE_HOME, TASKS_INDEX_DIR, WINDOWS_DIR, isInside, realpathSafe } from './core/paths';
+import { HIDE, installMacNotifier, systemNotify, toPosix } from './core/platform';
 import { RepoDiff, RepoPrStatus, finishBlockers } from './core/review';
 import {
   STATE_ICON,
@@ -27,9 +27,11 @@ import {
   stateLabel,
   timeAgo,
 } from './core/sessions';
-import { SourceFolder, Task, TaskRepo, expandSources, findTaskForPath, listTasks, refreshClaudeMd, slugify, taskParents } from './core/task';
+import { SourceFolder, Task, TaskRepo, expandSources, findTaskForPath, listTasks, refreshClaudeMd, slugify, taskOrigin, taskParents } from './core/task';
 
 const windowId = crypto.randomUUID();
+/** app de notificações do macOS (o clique abre a janela da sessão); undefined: aviso pelo AppleScript */
+let macNotifier: string | undefined;
 let cliPath = '';
 let hookSrc = '';
 let walkthroughId = '';
@@ -399,11 +401,48 @@ async function openSession(s: SessionState, tasks: Task[]): Promise<void> {
   const folders = vscode.workspace.workspaceFolders ?? [];
   const here = task || (s.cwd && folders.some((f) => isInside(realpathSafe(s.cwd!), realpathSafe(f.uri.fsPath))));
   if (!here) {
-    // Abrir aqui uma sessão que já está aberta em outra janela misturaria as mensagens.
-    void vscode.window.showInformationMessage(t('This session belongs to another window ({0}). Open it from there.', s.cwd ?? '?'));
+    // Abrir aqui uma sessão que já está aberta em outra janela misturaria as mensagens: traz a janela dela.
+    const owner = s.cwd ? ownerWindow(s.cwd, listWindows()) : undefined;
+    const target = owner && (owner.window.workspaceFile ?? (owner.window.folders?.length === 1 ? owner.window.folders[0] : undefined));
+    if (owner && target) {
+      sendRequest({ type: 'focus-session', windowId: owner.window.id, sessionId: s.sessionId });
+      await vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(target), { forceNewWindow: true });
+      return;
+    }
+    void vscode.window.showInformationMessage(t('This session belongs to another window ({0}). Open it from there.', owner?.window.name ?? s.cwd ?? '?'));
     return;
   }
   await vscode.env.openExternal(sessionUri(s.sessionId));
+}
+
+/** Nome desta janela: o do workspace salvo, o da pasta, ou o da pasta comum a todas as pastas abertas. */
+function windowName(): string | undefined {
+  const wf = vscode.workspace.workspaceFile;
+  if (wf?.scheme === 'file') return path.basename(wf.fsPath).replace(/\.code-workspace$/i, '');
+  const folders = (vscode.workspace.workspaceFolders ?? []).filter((f) => f.uri.scheme === 'file').map((f) => f.uri.fsPath);
+  if (folders.length === 1) return path.basename(folders[0]);
+  if (!folders.length) return undefined;
+  const parents = new Set(folders.map((f) => path.dirname(f)));
+  return parents.size === 1 ? path.basename([...parents][0]) : `${path.basename(folders[0])} +${folders.length - 1}`;
+}
+
+/**
+ * Onde a sessão está, para reconhecer o aviso: "alwaysfit › api-mobile-laravel" (janela › repo) ou
+ * "alwaysfit › login" (de onde a task veio › task).
+ */
+function sessionPlace(s: SessionState, tasks: Task[], windows: WindowInfo[]): string {
+  const task = s.taskId ? tasks.find((x) => x.id === s.taskId) : undefined;
+  if (task) {
+    const origin = taskOrigin(task);
+    return origin ? `${origin} › ${task.name}` : task.name;
+  }
+  if (!s.cwd) return 'Taskspace';
+  const owner = ownerWindow(s.cwd, windows);
+  if (!owner) return path.basename(s.cwd);
+  const rel = path.relative(owner.folder, realpathSafe(s.cwd));
+  const item = rel ? rel.split(path.sep)[0] : path.basename(owner.folder);
+  const name = owner.window.name;
+  return name && name !== item ? `${name} › ${item}` : item;
 }
 
 /**
@@ -514,7 +553,15 @@ async function newTask(): Promise<void> {
             '--edit',
             picks.map((p) => p.label).join(','),
             '--options',
-            JSON.stringify({ withDeps: opts.withDeps, personal: opts.personal, deps: opts.deps, root: opts.root, bring }),
+            JSON.stringify({
+              withDeps: opts.withDeps,
+              personal: opts.personal,
+              deps: opts.deps,
+              root: opts.root,
+              bring,
+              // numa janela de task, a nova task vem do mesmo lugar que esta
+              origin: (currentTask() && taskOrigin(currentTask()!)) ?? windowName(),
+            }),
           ],
           (line) => progress.report({ message: line }),
         ),
@@ -1351,8 +1398,21 @@ export function activate(ctx: vscode.ExtensionContext): void {
   for (const d of [SESSIONS_DIR, TASKS_INDEX_DIR, WINDOWS_DIR, REQUESTS_DIR, NOTICES_DIR]) fs.mkdirSync(d, { recursive: true });
 
   const register = () =>
-    registerWindow({ id: windowId, pid: process.pid, workspaceFile: currentWorkspaceFile(), focused: vscode.window.state.focused, ts: Date.now() });
+    registerWindow({
+      id: windowId,
+      pid: process.pid,
+      workspaceFile: currentWorkspaceFile(),
+      name: windowName(),
+      folders: (vscode.workspace.workspaceFolders ?? []).filter((f) => f.uri.scheme === 'file').map((f) => f.uri.fsPath),
+      focused: vscode.window.state.focused,
+      ts: Date.now(),
+    });
   register();
+  try {
+    macNotifier = installMacNotifier(ctx.extensionPath, BIN_DIR);
+  } catch {
+    macNotifier = undefined;
+  }
 
   const provider = new TasksProvider();
   const view = vscode.window.createTreeView('taskspace.tasks', { treeDataProvider: provider, showCollapseAll: true });
@@ -1361,7 +1421,7 @@ export function activate(ctx: vscode.ExtensionContext): void {
   status.command = 'taskspace.tasks.focus';
 
   const handleRequests = () => {
-    for (const r of takeRequests(currentWorkspaceFile())) {
+    for (const r of takeRequests(currentWorkspaceFile(), windowId)) {
       if (r.type === 'focus-session' && r.sessionId) void vscode.env.openExternal(sessionUri(r.sessionId));
       if (r.type === 'close-window') void vscode.commands.executeCommand('workbench.action.closeWindow');
     }
@@ -1426,17 +1486,25 @@ export function activate(ctx: vscode.ExtensionContext): void {
       previous.set(s.sessionId, s.state);
       if (firstLoad || before === s.state || before === undefined) continue;
       if (s.state !== 'needs_input' && s.state !== 'done' && s.state !== 'error') continue;
-      const where = s.taskId ? `[${s.taskId}] ` : '';
+      const place = sessionPlace(s, provider.tasks, provider.windows);
       const what = needsLabel(s.needs) ?? stateLabel(s.state);
       if (vscode.window.state.focused) {
         // só a janela em foco avisa dentro do VS Code, para não repetir em todas
         const GO = t('Go');
-        void vscode.window.showInformationMessage(`${STATE_ICON[s.state]} ${where}${sessionLabel(s)}: ${what}`, GO).then((p) => {
+        void vscode.window.showInformationMessage(`${STATE_ICON[s.state]} ${place} — ${sessionLabel(s)}: ${what}`, GO).then((p) => {
           if (p) void openSession(s, provider.tasks);
         });
       } else if (!anyFocused && leader && settings().osNotifications) {
-        // nenhuma janela em foco: uma única janela (a "líder") avisa pelo sistema
-        systemNotify('Taskspace', `${where}${sessionLabel(s)}: ${what}`);
+        // nenhuma janela em foco: uma única janela (a "líder") avisa pelo sistema; o clique traz a janela da sessão
+        systemNotify(
+          {
+            title: place,
+            subtitle: `${STATE_ICON[s.state]} ${what}`,
+            body: sessionLabel(s),
+            link: `${vscode.env.uriScheme}://${extCtx.extension.id}/session?id=${encodeURIComponent(s.sessionId)}`,
+          },
+          macNotifier,
+        );
       }
     }
     firstLoad = false;
@@ -1513,6 +1581,15 @@ export function activate(ctx: vscode.ExtensionContext): void {
       }
     }),
     vscode.workspace.onDidChangeWorkspaceFolders(() => register()),
+    // clique numa notificação do sistema: vscode://dags0n.taskspace/session?id=<sessão>
+    vscode.window.registerUriHandler({
+      handleUri(uri) {
+        const id = new URLSearchParams(uri.query).get('id');
+        if (uri.path !== '/session' || !id) return;
+        const s = listSessions().find((x) => x.sessionId === id);
+        if (s) void openSession(s, listTasks());
+      },
+    }),
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (!e.affectsConfiguration('taskspace')) return;
       if (e.affectsConfiguration('taskspace.language')) applyLanguage();

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.0
+
+- Notifications say where the session is: the title is the window's folder or workspace and the repo (`alwaysfit › api-mobile-laravel`), or where the task came from and the task (`alwaysfit › login`); the state and the prompt come below.
+- macOS: clicking a notification brings the session's VS Code window forward and opens the session, instead of opening Script Editor. Notifications now come from a small Taskspace app (installed in `~/.taskspace/bin`), and macOS asks once whether it may send them. If you say no, or on macOS before 13, they come the old way.
+- Clicking a session of another window in the panel also brings that window forward (before, only for tasks).
+
 ## 0.5.2
 
 - **Update Default Branch of All Repos** also skips the repos of a parent folder while Claude is working in that folder itself (it may be changing any of them). Sessions in your home folder do not count.

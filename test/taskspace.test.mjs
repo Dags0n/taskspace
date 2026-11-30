@@ -426,11 +426,17 @@ test('parent folder: repos with the same name in two folders get distinct names'
   s.run('git', ['init', '-q', '-b', 'main', other]);
   s.write(path.join(other, 'f.txt'), 'x\n');
   s.commit(other, 'init');
-  const task = s.create('twins', [path.dirname(api), other], 'api,other-api');
+  const task = s.create('twins', [path.dirname(api), other], 'api,other-api', { origin: 'my window' });
+  assert.equal(task.origin, 'my window', 'the window the task came from names it in notifications');
   assert.deepEqual(task.repos.map((r) => [r.id, r.source]), [['api', api], ['other-api', other]]);
   assert.equal(s.git(path.join(task.dir, 'other-api'), 'branch', '--show-current'), 'task/twins');
   const res = s.cliJson('sync-main', '--sources', JSON.stringify([{ id: 'proj', path: path.dirname(api) }, { id: 'api', path: other }]), '--dry-run');
   assert.deepEqual(res.map((r) => r.id), ['api', 'other-api'], 'the report uses the same distinct names');
+  // criada de um .code-workspace: a origem é o nome dele
+  const ws = path.join(s.R, 'produto.code-workspace');
+  fs.writeFileSync(ws, JSON.stringify({ folders: [{ path: other }] }));
+  const fromWs = s.cliJson('create', 'from-ws', '--from', ws, '--edit', 'api', '--options', JSON.stringify({ root: path.join(s.R, 'tasks'), withDeps: false }));
+  assert.equal(fromWs.origin, 'produto');
 });
 
 test('sync-main: skips repos where Claude is working', (t) => {

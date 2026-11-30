@@ -21,6 +21,9 @@ jobs:
       - run: npm ci
       - run: npm run check
       - run: npm test
+      - name: Build the macOS notifier
+        if: matrix.os == 'macos-latest'
+        run: node scripts/build-notifier.mjs --required
       - name: Package the extension
         if: matrix.os == 'ubuntu-latest'
         run: npm run package

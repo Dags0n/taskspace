@@ -16,7 +16,7 @@ Working with an agent on one task at a time is slow; working on several at once 
 
 - **Tasks across many repos.** Create a task from the folders open in VS Code: one repo, a parent folder with your repos inside it, or a multi-root workspace. With a parent folder, Claude in the task still gets its `CLAUDE.md` and knows where its shared files (`docker-compose.yml`, docs...) are. Pick the repos it will change: ✏️ editable repos get a worktree, 👁 context repos stay as they are so the agent still sees the whole system. Each task opens in its own window.
 - **Your local setup comes along.** Personal files (`.env`, `.claude/`, a local `CLAUDE.md`...) are copied into each worktree and kept out of the task's commits. Dependency folders (`node_modules`, `vendor`) are copied too, using copy-on-write cloning when the disk supports it (APFS, Btrfs, XFS).
-- **Live session status.** See which Claude session is 🔵 working, 🟡 needs you (permission, question, plan approval), ✅ done or 🔴 failed. The status bar counts who needs you, and you get a notification when a session stops, even if VS Code is in the background.
+- **Live session status.** See which Claude session is 🔵 working, 🟡 needs you (permission, question, plan approval), ✅ done or 🔴 failed. The status bar counts who needs you, and you get a notification when a session stops, even if VS Code is in the background. It says where the session is (`alwaysfit › api`, or the task), and clicking it brings that session's window forward; on macOS the system asks once whether Taskspace may send notifications.
 - **Edit guard.** Claude is blocked from editing context repos, the main checkout of an editable repo or the shared files of the parent folder, and told which worktree path to use instead.
 - **Bring files from main.** Need uncommitted work from your main checkout? Pick the files; Taskspace applies just your local diff (with a 3-way merge if main moved on) or copies untracked and ignored files.
 - **Review and ship.** Review a task's changes in VS Code's changes editor, open one PR per repo with the PRs linked to each other, and **Finish** the task after the merge to clean up worktrees and branches. Nothing with pending work is ever deleted without an explicit choice.
@@ -43,7 +43,7 @@ The **Getting Started** walkthrough (`?` in the Taskspace view) shows the same s
 
 ## What Taskspace changes on your machine
 
-- `~/.taskspace/`: session status, the task index and the installed hook.
+- `~/.taskspace/`: session status, the task index and the installed hook. On macOS also `bin/Taskspace.app`, a small app that only shows Taskspace's notifications (so that clicking one opens the right VS Code window).
 - `~/.claude/settings.json`: Taskspace's hooks (marked with `--taskspace-hook`), added only with your consent. A backup is kept once a day as `settings.json.taskspace-backup-YYYY-MM-DD`. **Taskspace: Remove Claude Code Hooks** removes them.
 - `<repos>.tasks/<task>/`: each task's folder, next to your repos by default (`taskspace.tasksRoot` changes it).
 - `.git/info/exclude` of your repos: a block named after the task hides its personal files from git while the task exists, and is removed with it.

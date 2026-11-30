@@ -3,6 +3,9 @@ node_modules/**
 test/**
 .github/**
 build.mjs
+scripts/**
+notifier/**
+dist/.notifier-*/**
 tsconfig.json
 **/*.map
 .gitignore

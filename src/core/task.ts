@@ -44,6 +44,8 @@ export interface Task {
   dir: string;
   workspaceFile: string;
   sourceWorkspace?: string;
+  /** nome da janela (workspace ou pasta) de onde a task foi criada, para identificá-la nos avisos */
+  origin?: string;
   createdAt: string;
   /** opções usadas para preparar os worktrees (o promote reaproveita) */
   options?: TaskOptions;
@@ -230,6 +232,14 @@ export function getTask(id: string): Task {
   return found;
 }
 
+/** De onde a task veio, para os avisos: a janela em que foi criada, a pasta pai dos repos ou o workspace. */
+export function taskOrigin(task: Task): string | undefined {
+  if (task.origin) return task.origin;
+  const parent = taskParents(task)[0];
+  if (parent) return path.basename(parent);
+  return task.sourceWorkspace ? path.basename(task.sourceWorkspace).replace(/\.code-workspace$/i, '') : undefined;
+}
+
 /** Pastas pai de onde vieram os repos da task (ver SourceFolder.parent); a pasta pessoal nunca conta. */
 export function taskParents(task: Task): string[] {
   // tasks da 0.5.0/0.5.1 podem ter gravado a pasta pessoal como pasta pai
@@ -395,6 +405,7 @@ export interface CreateOptions {
   /** por repo: mudanças do working tree da main a levar para a task */
   bring?: Record<string, LocalItem[]>;
   sourceWorkspace?: string;
+  origin?: string;
   log?: (msg: string) => void;
 }
 
@@ -458,6 +469,7 @@ export function createTask(opts: CreateOptions): Task {
     dir,
     workspaceFile: path.join(dir, `${id}.code-workspace`),
     sourceWorkspace: opts.sourceWorkspace,
+    origin: opts.origin,
     options: { personal: opts.personal, deps: opts.deps, withDeps: opts.withDeps !== false },
     createdAt: new Date().toISOString(),
     repos: ordered.map((s) => ({ id: s.id, source: s.path, role: 'context' as RepoRole, parent: s.parent })),

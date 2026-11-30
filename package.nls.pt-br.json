@@ -38,7 +38,7 @@
   "config.dependencyDirs": "Nomes de pastas tratadas como dependências e copiadas para os worktrees (ex.: `vendor`, `node_modules`).",
   "config.personalFiles": "Arquivos pessoais que vão com você para toda task, mesmo sem commit (padrões estilo gitignore). Ficam **fora dos commits da task**. Dica: use o botão 📌 em *Trazer arquivos da main* para adicionar um.",
   "config.tasksRoot": "Pasta onde as tasks são criadas (aceita `~`). Vazio = ao lado da pasta comum dos repos (ex.: `~/code/produto` → `~/code/produto.tasks`).",
-  "config.osNotifications": "Mostrar um aviso do sistema quando uma sessão precisar de você e nenhuma janela do VS Code estiver em foco (macOS, Windows e Linux com `notify-send`).",
+  "config.osNotifications": "Mostrar um aviso do sistema quando uma sessão precisar de você e nenhuma janela do VS Code estiver em foco (macOS, Windows e Linux com `notify-send`). No macOS, clicar nele traz a janela da sessão; o sistema pede permissão uma vez.",
   "config.ignoredNoise": "Arquivos ignorados pelo git que não aparecem em *Trazer arquivos da main* por serem só ruído (cache, build, logs). Padrões estilo gitignore.",
   "capabilities.untrusted": "O Taskspace roda comandos git e cria worktrees nos seus repositórios, por isso precisa de um workspace confiável.",
   "config.language": "Idioma do painel, das mensagens e dos avisos do Taskspace. Os nomes dos comandos e as descrições das configurações sempre seguem o idioma do VS Code.",

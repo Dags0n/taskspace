@@ -5,13 +5,17 @@
  */
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { NOTICES_DIR, REQUESTS_DIR, WINDOWS_DIR, pidAlive, readJson, realpathSafe, writeJsonAtomic } from './paths';
+import { NOTICES_DIR, REQUESTS_DIR, WINDOWS_DIR, isInside, pidAlive, readJson, realpathSafe, writeJsonAtomic } from './paths';
 
 export interface WindowInfo {
   id: string;
   /** pid do extension host: morre quando a janela fecha */
   pid: number;
   workspaceFile?: string;
+  /** nome para mostrar: o do workspace, o da pasta, ou o da pasta comum às pastas abertas */
+  name?: string;
+  /** pastas abertas na janela */
+  folders?: string[];
   focused: boolean;
   ts: number;
 }
@@ -43,12 +47,28 @@ export function windowForWorkspace(workspaceFile: string): WindowInfo | undefine
   return listWindows().find((w) => w.workspaceFile && realpathSafe(w.workspaceFile) === target);
 }
 
+/** A janela com a pasta mais específica que contém `cwd` (onde uma sessão do Claude está rodando). */
+export function ownerWindow(cwd: string, windows: WindowInfo[]): { window: WindowInfo; folder: string } | undefined {
+  const target = realpathSafe(cwd);
+  let best: { window: WindowInfo; folder: string; depth: number } | undefined;
+  for (const w of windows) {
+    for (const f of w.folders ?? []) {
+      const folder = realpathSafe(f);
+      if (!isInside(target, folder)) continue;
+      if (!best || folder.length > best.depth) best = { window: w, folder, depth: folder.length };
+    }
+  }
+  return best && { window: best.window, folder: best.folder };
+}
+
 export type RequestType = 'focus-session' | 'close-window';
 
+/** Pedido para uma janela: pelo workspace dela (janelas de task) ou pelo id (qualquer janela). */
 export interface WindowRequest {
   id: string;
   type: RequestType;
-  workspaceFile: string;
+  workspaceFile?: string;
+  windowId?: string;
   sessionId?: string;
   ts: number;
 }
@@ -60,8 +80,8 @@ export function sendRequest(req: Omit<WindowRequest, 'id' | 'ts'>): void {
   writeJsonAtomic(path.join(REQUESTS_DIR, `${id}.json`), { ...req, id, ts: Date.now() });
 }
 
-/** Retira (e apaga) os pedidos endereçados a este workspace; descarta pedidos velhos. */
-export function takeRequests(workspaceFile: string | undefined): WindowRequest[] {
+/** Retira (e apaga) os pedidos endereçados a esta janela (pelo id ou pelo workspace); descarta pedidos velhos. */
+export function takeRequests(workspaceFile: string | undefined, windowId?: string): WindowRequest[] {
   if (!fs.existsSync(REQUESTS_DIR)) return [];
   const mine: WindowRequest[] = [];
   const target = workspaceFile && realpathSafe(workspaceFile);
@@ -73,7 +93,8 @@ export function takeRequests(workspaceFile: string | undefined): WindowRequest[]
       fs.rmSync(file, { force: true });
       continue;
     }
-    if (target && realpathSafe(r.workspaceFile) === target) {
+    const forMe = (windowId && r.windowId === windowId) || (target && r.workspaceFile && realpathSafe(r.workspaceFile) === target);
+    if (forMe) {
       fs.rmSync(file, { force: true });
       mine.push(r);
     }

@@ -11,7 +11,24 @@ permissions:
   id-token: write # Trusted Publishing (OIDC)
 
 jobs:
+  # O app de notificações do macOS (notifier/main.swift) só compila num Mac.
+  notifier:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: mkdir -p dist && node scripts/build-notifier.mjs --required
+      # tar: o artifact (zip) perderia a permissão de execução
+      - run: tar -czf notifier.tgz -C dist notifier
+      - uses: actions/upload-artifact@v4
+        with:
+          name: notifier
+          path: notifier.tgz
+
   release:
+    needs: notifier
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -31,6 +48,13 @@ jobs:
 
       - run: npm run check
       - run: npm test
+      - uses: actions/download-artifact@v4
+        with:
+          name: notifier
+      - name: macOS notifier in the package
+        run: |
+          tar -xzf notifier.tgz -C dist && rm notifier.tgz
+          test -x dist/notifier/Taskspace.app/Contents/MacOS/taskspace-notifier
       - run: npm run package
 
       - name: Publish to the VS Code Marketplace
